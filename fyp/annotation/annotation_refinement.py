@@ -6,6 +6,7 @@ machine-annotations dataset, which keeps every version's history and the
 preferred view the app reads.
 """
 
+import re
 import time
 
 import numpy as np
@@ -22,6 +23,41 @@ from fyp.core.runtime import label
 from fyp.core.types import convert_dtypes_to_pyarrow
 
 logger = get_logger(__name__)
+
+
+# A second machine tags its result files ``<label>_<timestamp>_<tag>`` (see
+# ``gemini_calls.machine_file_suffix``); files written by the Hub itself end
+# at the timestamp.
+_SECOND_MACHINE_FILE = re.compile(r"_\d{14,}_[a-z0-9-]{1,24}\.(?:json|parquet)$")
+
+
+def is_second_machine_file(filename: str) -> bool:
+    """Whether a raw or refined annotation file was written by a second machine."""
+    return bool(_SECOND_MACHINE_FILE.search(str(filename)))
+
+
+def second_machine_files_held() -> bool:
+    """Whether a second machine's result files wait instead of joining the dataset.
+
+    They wait until an admin switches on backlog annotation by a second machine
+    (``backends.settings.second_machine_annotates``): the machine can annotate
+    ahead, and nothing of its work reaches the dataset, the embeddings or any
+    analysis before the Hub is ready for it. An unreadable setting holds.
+    """
+    try:
+        from fyp.annotation.backends.settings import second_machine_annotates
+
+        return not second_machine_annotates()
+    except Exception:
+        return True
+
+
+def files_to_consolidate(filenames) -> list[str]:
+    """``filenames`` without a second machine's files while those are held."""
+    names = list(filenames)
+    if not second_machine_files_held():
+        return names
+    return [fn for fn in names if not is_second_machine_file(fn)]
 
 
 def _machine_annotations_label() -> str:
@@ -315,11 +351,11 @@ def refine_and_save_all_raw_annotation_files(verbose=False, notebook_mode=False,
 
     result = {}
 
-    raw_annotation_files = [
+    raw_annotation_files = files_to_consolidate(
         fn
         for fn in data_io.listdir(storage_location="machine_annotations_raw")
         if fn.startswith(_machine_annotations_label()) and fn.endswith(".json")
-    ]
+    )
     result["raw_files"] = len(raw_annotation_files)
 
     refined_annotation_files = [
@@ -662,6 +698,8 @@ def consolidate_and_save_refined_annotations(
     for fn in data_io.listdir(storage_location="machine_annotations_refined"):
         if fn.startswith(_machine_annotations_label()) and fn.endswith(".parquet"):
             files_to_concatenate.append(fn)
+    # A second machine's files wait until an admin has switched it on.
+    files_to_concatenate = files_to_consolidate(files_to_concatenate)
     # Deterministic chronological order (the filenames are timestamped).
     # "Keep the latest annotation per item" leans on concat order, and local
     # listdir order is arbitrary — sorted order also makes the incremental

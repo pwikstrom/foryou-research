@@ -48,6 +48,10 @@ LOCATION = "cache"
 BACKLOG_FILENAME = "annotate_backlog.json"
 CLAIMS_FILENAME = "annotate_backlog_claims.json"
 STATUS_FILENAME = "annotate_backlog_status.json"
+# What the workers have finished. Their result files can wait a long time before
+# they join the dataset (see ``annotation_refinement.files_to_consolidate``), and
+# until then enrichment status still shows these videos as not annotated.
+DONE_FILENAME = "annotate_backlog_done.json"
 
 # A claim whose heartbeat is older than this is treated as abandoned.
 CLAIM_STALE_S = 900
@@ -150,7 +154,39 @@ def eligible_ids(item_ids=None, retry_ids=()) -> list[str]:
     again = [i for i in candidates if i in set(retry_ids)]
     if again:
         keep |= set(ce.annotation_eligible(again, status, retry_failed=True))
+    # Videos a worker has already finished, whose results have not joined the
+    # dataset yet: done ones are never listed again, failed ones only on a retry.
+    done = done_ids()
+    keep -= done["ok"] | (done["fail"] - set(again))
     return [i for i in candidates if i in keep]
+
+
+def done_ids() -> dict:
+    """What the workers have finished so far: ``{"ok": set, "fail": set}`` of ids."""
+    data = _load(DONE_FILENAME)
+    data = data if isinstance(data, dict) else {}
+    return {
+        "ok": {str(i) for i in data.get("ok") or []},
+        "fail": {str(i) for i in data.get("fail") or []},
+    }
+
+
+def _record_done(ok_ids, fail_ids) -> None:
+    """Add a finished chunk to the record (a later success clears an earlier failure)."""
+    ok_new = [str(i) for i in ok_ids]
+    fail_new = [str(i) for i in fail_ids]
+    if not ok_new and not fail_new:
+        return
+
+    def _mutate(current):
+        current = current if isinstance(current, dict) else {}
+        ok = list(dict.fromkeys([str(i) for i in current.get("ok") or []] + ok_new))
+        ok_set = set(ok)
+        fail = [str(i) for i in current.get("fail") or []] + fail_new
+        fail = [i for i in dict.fromkeys(fail) if i not in ok_set]
+        return {"ok": ok, "fail": fail, "updated_at": _now().isoformat()}
+
+    data_io.update_json(storage_location=LOCATION, filename=DONE_FILENAME, mutate=_mutate)
 
 
 def add(item_ids, lane: str = "rest", front: bool = False) -> dict:
@@ -467,6 +503,7 @@ def complete(claim_id: str, ok_ids, fail_ids) -> int:
     Returns:
         The number of ids left in the backlog.
     """
+    _record_done(ok_ids, fail_ids)
     remaining = _remove_from_backlog(ok_ids, fail_ids)
     release(claim_id)
     return remaining

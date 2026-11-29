@@ -780,6 +780,17 @@ switches it on (Admin → Backends → Second machine, setting
   heartbeat) when the second machine has written results since the last
   consolidation. This does not depend on the automatic-enrichment switch,
   and it waits while a scraper, an annotator or a pipeline step is running.
+- **Annotating ahead, with the switch off.** The machine itself does not
+  read the switch, so it can be started before an admin switches it on.
+  Its result files then wait: while the switch is off, the cleaning and
+  consolidation steps leave out every file with a machine name in it
+  (`annotation_refinement.files_to_consolidate`), so nothing the machine has
+  annotated reaches the dataset, the embeddings or any analysis. Switching
+  it on releases all waiting files to the next consolidation. Because
+  enrichment status cannot see waiting results, the machine keeps its own
+  record of finished videos (`cache/annotate_backlog_done.json`), and a
+  finished video is never listed in the backlog again; a failed one only
+  through **Retry failed**.
 - **Watching it.** The machine writes `annotate_backlog_status.json`; the
   admin section, a read-only line on Data Pipeline → Annotation and the daily
   operations report read it. The report turns red when videos remain and the

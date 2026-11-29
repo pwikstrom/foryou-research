@@ -694,7 +694,9 @@ grouped into Users, Annotation Pipeline, Data & Variables and System.*
   second computer with its own annotator (for example a Mac running local
   Qwen) works through the videos the Hub's annotator has not reached. It is
   one checkbox, off by default, and a Hub that runs on one computer should
-  leave it off. With it on, the section shows the **backlog**: the list of
+  leave it off. While it is off, anything a second computer has already
+  annotated waits and is not added to the dataset; ticking the box releases
+  it to the next consolidation. With it on, the section shows the **backlog**: the list of
   videos waiting for the second machine, in three lanes that are taken in
   this order: *urgent*, *coverage*, *rest*. You pick a study (or type a
   collection id), a lane, and whether the videos go to the front of that

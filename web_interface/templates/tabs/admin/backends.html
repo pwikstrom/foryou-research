@@ -82,7 +82,8 @@
         model) that annotates the videos this Hub has not annotated. That computer works through
         its own list, the <em>backlog</em>, and never the annotation queue above. It gives way to
         this Hub: it skips videos queued here, and where both have annotated a video, studies read
-        this Hub's annotation. A Hub that runs on one computer does not need this; choose the
+        this Hub's annotation. While this is off, anything that computer has already annotated
+        waits and is not added to the dataset. A Hub that runs on one computer does not need this; choose the
         annotation backend above instead. Setting up the second computer:
         <span class="font-mono">DEVELOPING.md</span>, &ldquo;Backlog Annotation on a Second Machine&rdquo;.
     </p>

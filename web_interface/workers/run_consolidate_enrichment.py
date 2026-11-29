@@ -236,6 +236,7 @@ def run_consolidate_enrichment(
     import fyp.core.data_io as data_io
     from fyp.analysis.datasets.enrichment_status import consolidate_enrichment_data
     from fyp.analysis.organize_datasets import MACHINE_ANNOTATIONS_LABEL, SCRAPES_LABEL
+    from fyp.annotation import annotation_refinement
 
     task_args = task_args or {}
     auto_refresh = bool(task_args.get("auto_refresh"))
@@ -270,11 +271,15 @@ def run_consolidate_enrichment(
         for fn in data_io.listdir(storage_location="scrape")
         if fn.startswith(SCRAPES_LABEL) and fn.endswith(".parquet")
     }
-    current_annotation = {
-        fn
-        for fn in data_io.listdir(storage_location="machine_annotations_refined")
-        if fn.startswith(MACHINE_ANNOTATIONS_LABEL) and fn.endswith(".parquet")
-    }
+    # A second machine's files wait until an admin has switched it on, so they
+    # are not "new" before then (see ``annotation_refinement.files_to_consolidate``).
+    current_annotation = set(
+        annotation_refinement.files_to_consolidate(
+            fn
+            for fn in data_io.listdir(storage_location="machine_annotations_refined")
+            if fn.startswith(MACHINE_ANNOTATIONS_LABEL) and fn.endswith(".parquet")
+        )
+    )
 
     new_scrape_count = len(current_scrape - known_scrape)
     new_annotation_count = len(current_annotation - known_annotation)

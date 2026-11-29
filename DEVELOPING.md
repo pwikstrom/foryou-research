@@ -603,6 +603,12 @@ views are picked exactly as before, so a Hub that runs on one machine is
 unaffected. (Such a Hub that wants local Qwen simply selects it as the
 annotation backend.)
 
+The second machine may be started before the switch is on. Its results then
+wait in the result folders and are left out of every consolidation until an
+admin switches it on, so it can annotate ahead while the Hub is not yet ready
+to use its annotations. It keeps a record of the videos it has finished
+(`cache/annotate_backlog_done.json`), so none is listed twice.
+
 The two annotators never share a queue:
 
 - **The hosted Hub** reads `cache/to_annotate.json`, as always.

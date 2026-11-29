@@ -12,6 +12,15 @@ public version. Entries below describe the Hub as it stands at that release.
 
 ### Added
 
+- **A second machine's results wait until it is switched on.** While Admin →
+  Backends → Second machine is off, the cleaning and consolidation steps
+  leave out result files written by a second machine, so the machine can
+  annotate ahead without its work reaching the dataset, the embeddings or any
+  analysis. Switching it on releases the waiting files to the next
+  consolidation. The machine records the videos it has finished
+  (`cache/annotate_backlog_done.json`), so a video whose result is waiting is
+  not listed in the backlog again.
+
 - **A second machine can annotate the backlog with its own annotator.** A Mac
   running a local model works through the unannotated remainder from a
   separate list while the hosted Hub keeps annotating with the admin-selected
