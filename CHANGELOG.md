@@ -12,6 +12,15 @@ public version. Entries below describe the Hub as it stands at that release.
 
 ### Added
 
+- **Corrections that bring annotation versions into one embedding space**
+  (`fyp/analysis/embedding_correction.py`). Videos annotated by different
+  versions (an older Gemini, a local Qwen) sit in slightly different places
+  in the embedding space. The module fits one correction per version to a
+  reference version on videos annotated by both, chooses its strength by a
+  fixed rule, checks that corrected vectors cannot be told from the
+  reference's, and stores the result. Raw vectors are kept as they are. It
+  is not yet used by any step of the Hub.
+
 - **A second machine's results wait until it is switched on.** While Admin →
   Backends → Second machine is off, the cleaning and consolidation steps
   leave out result files written by a second machine, so the machine can
@@ -190,6 +199,15 @@ public version. Entries below describe the Hub as it stands at that release.
   contract's answer next to every submitted coder's, and the coders' notes.
 
 ### Fixed
+
+- **Adding a study's videos to the second machine's backlog now finds them.**
+  The lookup read the study's stored dataset, which holds only annotated
+  videos, so it never found any that were still waiting. It now reads what
+  the donors of the study's collections viewed.
+- **A video whose annotation timed out is no longer filed under the legacy
+  annotation version.** The row now carries the version that was being used.
+- **Failed videos in the backlog can be listed again one group at a time**
+  (`backlog_annotator retry-failed --file ids.txt`) instead of all at once.
 
 - **Local annotation no longer fails on videos stored at a very low frame rate.**
   The local Qwen and MiniCPM backends cut still frames at evenly spaced points,

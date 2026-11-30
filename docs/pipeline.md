@@ -1171,6 +1171,26 @@ Design points:
   `naming_mode` / …), and **micro-niche naming degrades to deterministic
   term-based labels when Gemini is not configured** (the `_ask` seam is the
   hook for a future `local_llm` naming mode).
+- **One space for several annotation versions**
+  (`fyp/analysis/embedding_correction.py`). Two annotation versions describe
+  the same video in slightly different words, so their vectors sit in
+  slightly different places and distances across versions come out a little
+  too large. One version is the reference; every other version gets one
+  correction straight to it (never a chain), fitted on **anchor videos**
+  annotated by both: a ridge regression predicts how far the version's vector
+  is from the reference's, `corrected = unit(q + q @ W + b)`. Raw vectors are
+  never changed. How hard the regression is held back is chosen by a rule
+  (`choose_strength`): fit on half of the participants, correct the other
+  half, and take the strength whose share of near-identical consecutive
+  videos is closest to the reference's, both for the version alone and mixed
+  with the reference; ties go to the gentler strength. The closest fit is not
+  used, because it squeezes similar videos together. A corrected version
+  must also not be recognisable by a linear classifier (`tell_apart`).
+  `accept` runs all of it and `save` / `load` keep one correction per
+  version and embedding scope under `recoded/embedding_correction__*.npz`,
+  listed in `recoded/embedding_corrections.json`. **The module is not yet
+  called by any step**: the embedding store does not yet record which
+  annotation version a vector came from.
 - Gating mirrors annotation: `process_routes.api_start` refuses
   `embeddings_refresh` when the active backend's `availability()` fails,
   `process_manager.start_process` and the consolidate pipeline skip Cloud Run
