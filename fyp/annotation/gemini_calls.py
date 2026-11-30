@@ -606,6 +606,10 @@ def call_machine_threads(
                 "finish_reason": "DNF - worker timeout",
                 "response": "",
                 "model": _effective_model,
+                # Stamped like an answered row. Without it the cleaning step
+                # files the row under the legacy version, which it never was.
+                "prompt_fn": annotation_versioning.active_prompt_label(),
+                "annotation_version": annotation_versioning.active_annotation_version(),
             }
 
         monitor_thread.join(timeout=10)

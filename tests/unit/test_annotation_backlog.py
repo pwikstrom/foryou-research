@@ -265,3 +265,46 @@ def _write(folder, ids):
     path = folder / "ids.txt"
     path.write_text("\n".join(ids))
     return path
+
+
+def test_only_the_chosen_failed_ids_are_listed_again(store):
+    backlog.set_backlog(_ids(4))
+    c = backlog.claim(4)
+    backlog.complete(c["claim_id"], ok_ids=[], fail_ids=c["items"])
+    # An id that never failed may be in the list; it is left alone.
+    assert backlog.retry_failed(item_ids=[*_ids(2, 1), "not-a-failed-id"]) == 2
+    state = backlog.load_backlog()
+    assert state["items"] == _ids(2, 1) and state["retry"] == _ids(2, 1)
+    assert state["failed"] == [_ids(4)[0], _ids(4)[3]]
+
+
+def test_a_study_names_the_videos_its_collections_viewed(monkeypatch):
+    import pandas as pd
+
+    from web_interface.services import collection_enrichment as ce
+    from web_interface.services import study_data
+
+    seen = {}
+
+    def _load(storage_location, filename, columns, filters):
+        seen.update(location=storage_location, filename=filename, filters=filters)
+        return pd.DataFrame(
+            {
+                "collection_id": ["b", "a", "a", "a", "a"],
+                "item_id": ["3", "2", "1", "1", "9"],
+                "activity_type": ["play", "play", "observe", "play", "like"],
+                "local_timestamp": pd.to_datetime(
+                    ["2026-01-01", "2026-01-03", "2026-01-02", "2026-01-04", "2026-01-01"]
+                ),
+            }
+        )
+
+    monkeypatch.setattr(study_data, "get_study_frame_collections", lambda study: {"a", "b"})
+    monkeypatch.setattr(data_io, "load_parquet_selective", _load)
+    # Viewed videos only, collection by collection, each in viewing order, once each.
+    assert backlog.study_item_ids("s") == ["1", "2", "3"]
+    assert seen["location"] == "recoded" and seen["filename"] == ce.RECODED_FILENAME
+    assert seen["filters"] == [("collection_id", "in", ["a", "b"])]
+
+    monkeypatch.setattr(study_data, "get_study_frame_collections", lambda study: None)
+    assert backlog.study_item_ids("unbuilt") == []

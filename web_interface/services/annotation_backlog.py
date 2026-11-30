@@ -267,21 +267,28 @@ def set_paused(paused: bool) -> None:
     _update(lambda backlog: backlog.__setitem__("paused", bool(paused)))
 
 
-def retry_failed(lane: str = "rest") -> int:
-    """List the failed ids again; their earlier failure is ignored when they are claimed.
+def retry_failed(lane: str = "rest", item_ids=None) -> int:
+    """List failed ids again; their earlier failure is ignored when they are claimed.
+
+    Args:
+        lane: The lane they are listed in.
+        item_ids: Only these failed ids (None = every failed id). Ids that are
+            not recorded as failed are left alone, so a list may be given freely.
 
     Returns:
         The number of ids listed again.
     """
     if lane not in LANES:
         raise ValueError(f"Unknown lane {lane!r} (lanes: {', '.join(LANES)})")
+    only = None if item_ids is None else {str(i) for i in item_ids}
     out: dict = {}
 
     def _change(backlog):
-        again = list(backlog["failed"])
+        again = [i for i in backlog["failed"] if only is None or i in only]
         out["n"] = len(again)
+        taken = set(again)
         backlog["retry"] = list(dict.fromkeys(backlog["retry"] + again))
-        backlog["failed"] = []
+        backlog["failed"] = [i for i in backlog["failed"] if i not in taken]
         listed = {i for name in LANES for i in backlog["lanes"][name]}
         backlog["lanes"][lane] += [i for i in again if i not in listed]
 
@@ -290,22 +297,35 @@ def retry_failed(lane: str = "rest") -> int:
 
 
 def study_item_ids(study_name: str) -> list[str]:
-    """Every video of a study's frame (its cached dataset; built if missing)."""
-    filename = f"{study_name}_recoded.parquet"
-    frame = None
-    if data_io.exists(storage_location=LOCATION, filename=filename):
-        frame = data_io.load_parquet_selective(
-            storage_location=LOCATION, filename=filename, columns=["item_id"]
-        )
-    if frame is None or frame.empty:
-        from fyp.analysis.organize_datasets import create_study_recoded_dataset
+    """Every video the donors of a study's collections viewed, in viewing order.
 
-        frame = create_study_recoded_dataset(
-            study_name=study_name, save_to_cache=True, verbose=False
-        )
+    A study's stored dataset holds only annotated videos, so it can never name
+    the ones still waiting. The videos come from the viewing activity of the
+    collections in the study's frame instead, read in one pass.
+
+    Returns:
+        Video ids, collection by collection, each in viewing order; empty when
+        the study has not been built.
+    """
+    from fyp.core.activity_vocabulary import VIDEO_VIEW_TYPES
+    from web_interface.services import collection_enrichment as ce
+    from web_interface.services import study_data
+
+    collections = study_data.get_study_frame_collections(study_name)
+    if not collections:
+        return []
+    frame = data_io.load_parquet_selective(
+        storage_location="recoded",
+        filename=ce.RECODED_FILENAME,
+        columns=["collection_id", "item_id", "activity_type", "local_timestamp"],
+        filters=[("collection_id", "in", sorted(str(c) for c in collections))],
+    )
     if frame is None or frame.empty:
         return []
-    return list(dict.fromkeys(frame["item_id"].dropna().astype(str)))
+    frame = frame[frame["activity_type"].astype(str).isin(VIDEO_VIEW_TYPES)]
+    frame = frame[frame["item_id"].notna() & (frame["item_id"].astype(str) != "")]
+    frame = frame.sort_values(["collection_id", "local_timestamp"], kind="stable")
+    return list(dict.fromkeys(frame["item_id"].astype(str)))
 
 
 def collection_item_ids(collection_id: str) -> list[str]:

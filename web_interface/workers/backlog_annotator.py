@@ -271,7 +271,8 @@ def main(argv=None) -> int:
     p_empty.add_argument("--lane", choices=backlog.LANES, default=None)
     sub.add_parser("pause", help="Workers stop taking new chunks")
     sub.add_parser("resume", help="Workers carry on")
-    sub.add_parser("retry-failed", help="List the failed videos again")
+    retry = sub.add_parser("retry-failed", help="List the failed videos again")
+    retry.add_argument("--file", help="Only the failed videos in this file, one video id per line")
     args = parser.parse_args(argv)
 
     if args.command == "status":
@@ -301,7 +302,8 @@ def main(argv=None) -> int:
         backlog.set_paused(args.command == "pause")
         print("Paused." if args.command == "pause" else "Resumed.")
     elif args.command == "retry-failed":
-        print(f"{backlog.retry_failed():,} failed video(s) listed again.")
+        only = _read_ids(args.file) if args.file else None
+        print(f"{backlog.retry_failed(item_ids=only):,} failed video(s) listed again.")
     else:
         if machine_backend_override() is None:
             print(

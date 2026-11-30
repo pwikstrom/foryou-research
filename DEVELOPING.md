@@ -649,6 +649,7 @@ python -m web_interface.workers.backlog_annotator add --study "My study" --front
 python -m web_interface.workers.backlog_annotator add --collection <id> --lane coverage
 python -m web_interface.workers.backlog_annotator add --all            # every annotatable video, to the last lane
 python -m web_interface.workers.backlog_annotator pause                # also: resume, retry-failed, empty [--lane], remove --file ids.txt
+python -m web_interface.workers.backlog_annotator retry-failed --file ids.txt   # only these failed videos; without --file, all of them
 ```
 
 Two environment variables make a machine a second annotator. Neither is ever
