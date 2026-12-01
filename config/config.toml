@@ -176,6 +176,19 @@ with_audio = true
 # General → Embeddings). The embedding store is scoped per model, so changing
 # a backend's model_id (or switching backends) re-embeds under the new model —
 # old vectors are kept and remain valid for the old model id.
+[embedding]
+# The text each video's vector is built from. "h" is the nine-line text
+# (story, activity, 300 characters of transcript, on-screen text, objects,
+# symbols/brands, people, sounds/music, hashtags); "v1" is the original
+# seven-line text. The store is scoped per text as well as per model: an
+# install that holds "v1" vectors keeps reading them while the "h" vectors are
+# built by the embeddings refresh, and switches to "h" by itself once they
+# cover every annotated video. Then refresh the map and the sessions data.
+# Set "v1" to stay on the original text and not embed anything again.
+doc_variant = "h"
+# Optional pin: the text readers use, whatever has been built (no automatic
+# switch while set). Leave unset in normal use.
+# read_doc_variant = "v1"
 
 # Default Gemini embedding backend (Vertex AI or API-key mode).
 # gemini-embedding-001 supports Matryoshka truncation to 768/1536/3072 dims;

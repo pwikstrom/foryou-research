@@ -152,11 +152,16 @@ def run_embeddings_refresh(
 
     # Keep the dense random-access sidecar (and the fingerprint-stamped corpus
     # mean) current — O(new shards), so this is one part per batch. A derived
-    # cache must never fail the embedding run itself.
+    # cache must never fail the embedding run itself. The sidecar kept current
+    # is the one of the text this batch was built from, so that while a store
+    # is being rebuilt from a new text its sidecar is ready the moment readers
+    # switch over.
     try:
         from fyp.analysis import embedding_store
 
-        embedding_store.ensure_dense_store(backend.model_id(), reporter=reporter)
+        embedding_store.ensure_dense_store(
+            backend.model_id(), reporter=reporter, doc_variant=result.get("doc_variant")
+        )
     except Exception as exc:
         reporter.log(f"Dense-store compaction failed (non-fatal): {exc}")
 

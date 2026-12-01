@@ -513,7 +513,8 @@ b = get_backend(active_backend_name()); print(b.name, b.model_id(), b.availabili
 
 Then run `python -m web_interface.workers.run_embeddings_refresh --batch-size 50` —
 the boot log names the backend and model, and a new
-`video_embeddings__*.parquet` shard appears with the model stamped per row.
+`video_embeddings_h__*.parquet` shard appears with the model, the text
+(`doc_variant`) and each video's annotation version stamped per row.
 
 ## First run
 

@@ -41,7 +41,7 @@ def mixed_store(monkeypatch):
 
     def _load(storage_location, filename, columns=None, **kw):
         df = shards[filename]
-        return df[columns] if columns else df
+        return df[[c for c in columns if c in df.columns]] if columns else df
 
     monkeypatch.setattr(embeddings.data_io, "load_parquet_selective", _load)
     return shards
@@ -98,7 +98,9 @@ def test_load_embeddings_dedupes_twin_shards(monkeypatch):
         embeddings.data_io,
         "load_parquet_selective",
         lambda storage_location, filename, columns=None, **kw: (
-            shards[filename][columns] if columns else shards[filename]
+            shards[filename][[c for c in columns if c in shards[filename].columns]]
+            if columns
+            else shards[filename]
         ),
     )
 

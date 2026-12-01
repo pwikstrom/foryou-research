@@ -48,6 +48,9 @@ def _reset_perf_caches():
         data._COLLECTION_PLAYS_CACHE.clear()
         data._EPVMAX_CACHE.update({"key": None, "df": None})
         data._MEAN_CACHE.update({"ts": 0.0, "model": None, "mean": None})
+    emb = sys.modules.get("fyp.analysis.embeddings")
+    if emb is not None:
+        emb._active_cache.clear()
 
 
 @pytest.fixture(autouse=True)
