@@ -46,6 +46,7 @@ import pandas as pd
 import pyarrow as pa
 
 import fyp.core.data_io as data_io
+from fyp.analysis import embedding_correction
 from fyp.analysis.embedding_backends import active_backend_name, get_backend
 from fyp.core.fyp_config import get_config
 from fyp.core.logging_setup import get_logger
@@ -1244,4 +1245,14 @@ def load_embeddings(
         del df
         if reporter is not None:
             reporter.log(f"Loaded shard {shard} ({n_rows:,} rows)")
+    # One space for every annotation version: rows whose version has a stored
+    # correction are moved to the reference version's place (a no-op, without
+    # a copy, when nothing is stored for the scope).
+    if ANNOTATION_VERSION_COL in scan.columns:
+        kept_versions = scan[ANNOTATION_VERSION_COL].to_numpy(dtype=object)[keep]
+        out, counts = embedding_correction.correct_stored(
+            out, kept_versions, embedding_correction.scope_of(model, doc_variant)
+        )
+        if counts.get("corrected") and reporter is not None:
+            reporter.log(f"Corrected to the reference annotation version: {counts['corrected']}")
     return kept_ids, out

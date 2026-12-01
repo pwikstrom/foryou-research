@@ -27,12 +27,15 @@ This module is arithmetic and storage only. It knows nothing about where the
 vectors come from; callers hand it matrices.
 """
 
+import hashlib
 import io
+import json
 import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 import numpy as np
+import pandas as pd
 
 import fyp.core.data_io as data_io
 
@@ -481,8 +484,96 @@ def load(scope: str, version: str) -> Correction | None:
         )
 
 
+# Rows corrected at a time: a block is rows x dim x 8 bytes while it is worked on.
+CORRECT_BLOCK = 8192
+
+# Loaded corrections, by (file, fitted_at): a correction is about 9 MB to read
+# and the dense store asks for it once per shard.
+_loaded: dict[tuple[str, str], Correction] = {}
+
+
+def scope_of(model: str, doc_variant: str) -> str:
+    """The name of an embedding scope: one embedding model and one text."""
+    return f"{model}__doc-{doc_variant}"
+
+
+def state(doc_variant: str) -> str | None:
+    """A short stamp of the corrections stored for one text, or None when there are none.
+
+    It changes whenever a correction for that text is stored again, whatever
+    the embedding model, so anything derived from corrected vectors can tell
+    that it must be built again.
+    """
+    suffix = f"__doc-{doc_variant}"
+    found = {
+        scope: {
+            version: [entry.get("file"), entry.get("fitted_at"), entry.get("strength")]
+            for version, entry in sorted(versions.items())
+        }
+        for scope, versions in sorted(manifest().items())
+        if scope.endswith(suffix) and versions
+    }
+    if not found:
+        return None
+    return hashlib.sha256(json.dumps(found, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+def _load_cached(scope: str, version: str, entry: dict) -> Correction | None:
+    key = (str(entry.get("file")), str(entry.get("fitted_at")))
+    if key not in _loaded:
+        correction = load(scope, version)
+        if correction is None:
+            return None
+        _loaded[key] = correction
+    return _loaded[key]
+
+
+def correct_stored(raw: np.ndarray, versions, scope: str) -> tuple[np.ndarray, dict]:
+    """Correct stored vectors by the corrections kept for their scope, if any.
+
+    What the Hub calls wherever it reads vectors. With no correction stored
+    for the scope the matrix is returned as it is, untouched and uncopied.
+    Otherwise every row whose annotation version has a correction is
+    corrected, and rows of the reference version, of an unknown version, or of
+    a version without a correction are left as they are and counted.
+
+    Args:
+        raw: Raw vectors, shape ``(n, d)``.
+        versions: The annotation version of each row (missing = unknown).
+        scope: The embedding scope (:func:`scope_of`).
+
+    Returns:
+        ``(vectors, counts)`` as :func:`correct_raw`; ``counts`` is empty when
+        nothing is stored for the scope.
+    """
+    entries = manifest(scope)
+    if not entries:
+        return raw, {}
+    references = {str(e.get("reference")) for e in entries.values()}
+    if len(references) != 1:
+        raise ValueError(
+            f"The corrections stored for {scope} lead to different reference versions: "
+            f"{sorted(references)}"
+        )
+    names = np.asarray(["" if v is None or v is pd.NA or v != v else str(v) for v in versions])
+    loaded = {v: _load_cached(scope, v, e) for v, e in entries.items() if (names == v).any()}
+    return correct_raw(
+        raw,
+        names,
+        scope,
+        references.pop(),
+        corrections={v: c for v, c in loaded.items() if c is not None},
+        stored_only=True,
+    )
+
+
 def correct_raw(
-    raw: np.ndarray, versions, scope: str, reference: str, corrections: dict | None = None
+    raw: np.ndarray,
+    versions,
+    scope: str,
+    reference: str,
+    corrections: dict | None = None,
+    stored_only: bool = False,
 ) -> tuple[np.ndarray, dict]:
     """Correct a matrix of raw vectors, each by its own version's correction.
 
@@ -495,16 +586,18 @@ def correct_raw(
         versions: The annotation version of each row, length ``n``.
         scope: The embedding scope the vectors belong to.
         reference: The reference version.
-        corrections: Already loaded corrections by version (else loaded here).
+        corrections: Already loaded corrections by version.
+        stored_only: Use only ``corrections``; do not look any up.
 
     Returns:
         ``(vectors, counts)`` with ``counts`` = ``{"reference", "corrected":
-        {version: n}, "uncorrected": {version: n}}``.
+        {version: n}, "uncorrected": {version: n}}``. The result keeps the
+        input's number type.
     """
     versions = np.asarray([str(v) for v in versions])
     if len(versions) != len(raw):
         raise ValueError("One version per vector is needed")
-    out = np.array(raw, dtype=np.float32, copy=True)
+    out = np.array(raw, copy=True)
     counts = {
         "reference": int((versions == str(reference)).sum()),
         "corrected": {},
@@ -512,17 +605,19 @@ def correct_raw(
     }
     loaded = dict(corrections or {})
     for version in sorted(set(versions) - {str(reference)}):
-        mask = versions == version
-        if version not in loaded:
+        where = np.flatnonzero(versions == version)
+        if version not in loaded and not stored_only:
             loaded[version] = load(scope, version)
-        correction = loaded[version]
+        correction = loaded.get(version)
         if correction is None:
-            counts["uncorrected"][version] = int(mask.sum())
+            counts["uncorrected"][version] = len(where)
             continue
         if correction.reference != str(reference):
             raise ValueError(
                 f"The correction of {version} leads to {correction.reference}, not to {reference}"
             )
-        out[mask] = correction.apply_raw(raw[mask])
-        counts["corrected"][version] = int(mask.sum())
+        for start in range(0, len(where), CORRECT_BLOCK):
+            block = where[start : start + CORRECT_BLOCK]
+            out[block] = correction.apply_raw(raw[block]).astype(out.dtype)
+        counts["corrected"][version] = len(where)
     return out, counts

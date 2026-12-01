@@ -1224,9 +1224,20 @@ Design points:
   must also not be recognisable by a linear classifier (`tell_apart`).
   `accept` runs all of it and `save` / `load` keep one correction per
   version and embedding scope under `recoded/embedding_correction__*.npz`,
-  listed in `recoded/embedding_corrections.json`. **The module is not yet
-  called by any step**: the embedding store does not yet record which
-  annotation version a vector came from.
+  listed in `recoded/embedding_corrections.json`. **Where it is applied:**
+  wherever vectors are read. `load_embeddings` and the dense store
+  (`ensure_dense_store`, before a part is written and summed) call
+  `correct_stored` with each row's recorded annotation version, so the map,
+  the corpus mean and the session measures all work on corrected vectors,
+  while the shards keep the vectors as embedded. Rows of the reference
+  version, of a version without a stored correction, and rows with no
+  recorded version are left as they are. The stored corrections count as
+  part of a text's shard set (`embedding_store.shard_entries`), so storing
+  or replacing one moves the store fingerprint and everything derived is
+  built again, the dense store included. With nothing stored, nothing
+  changes and no fingerprint moves. **Not built yet:** fitting inside the
+  Hub. A correction is fitted outside (on the anchor videos' vectors under
+  both versions) and stored with `save`.
 - Gating mirrors annotation: `process_routes.api_start` refuses
   `embeddings_refresh` when the active backend's `availability()` fails,
   `process_manager.start_process` and the consolidate pipeline skip Cloud Run

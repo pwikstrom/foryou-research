@@ -34,8 +34,11 @@ public version. Entries below describe the Hub as it stands at that release.
   in the embedding space. The module fits one correction per version to a
   reference version on videos annotated by both, chooses its strength by a
   fixed rule, checks that corrected vectors cannot be told from the
-  reference's, and stores the result. Raw vectors are kept as they are. It
-  is not yet used by any step of the Hub.
+  reference's, and stores the result. Once a correction is stored, every
+  reader of the embedding store (the map, the corpus mean, the session
+  measures) gets corrected vectors for that version, and everything built
+  from the vectors is rebuilt. The vectors as embedded are kept. With no
+  correction stored the Hub behaves as before.
 
 - **Each embedding records where it came from.** A stored vector now carries
   the text it was built from and the version of the annotation behind it

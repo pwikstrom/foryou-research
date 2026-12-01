@@ -49,7 +49,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 import fyp.core.data_io as data_io
-from fyp.analysis import embeddings
+from fyp.analysis import embedding_correction, embeddings
 from fyp.core.logging_setup import get_logger
 
 logger = get_logger(__name__)
@@ -129,7 +129,21 @@ def shard_entries(doc_variant: str | None = None) -> list[tuple[str, int, float]
         st = data_io.stat(storage_location=STORE_LOCATION, filename=shard)
         if st is not None:
             entries.append((shard, int(st.get("size", 0)), float(st.get("mtime", 0.0))))
-    return entries
+    return entries + _corrections_entries(doc_variant)
+
+
+def _corrections_entries(doc_variant: str) -> list[tuple[str, int, float]]:
+    """The corrections stored for a variant, as one more entry of its shard set.
+
+    Readers get corrected vectors (:mod:`fyp.analysis.embedding_correction`),
+    so storing a correction changes what every consumer reads exactly as a
+    rewritten shard would. Counting it as part of the set makes the
+    fingerprint move, and a consumer comparing entry lists sees a rewrite,
+    not an append. With no correction stored there is no entry, and the
+    fingerprint is what it always was.
+    """
+    stamp = embedding_correction.state(doc_variant)
+    return [(f"corrections:{stamp}", 0, 0.0)] if stamp else []
 
 
 def fingerprint_of(entries) -> str:
@@ -446,7 +460,10 @@ def ensure_dense_store(model: str, reporter=None, doc_variant: str | None = None
     )
     index_file = _index_filename(model, doc_variant)
     current = _shard_state(doc_variant)
-    fp = fingerprint_of([(s["name"], s["size"], s["mtime"]) for s in current])
+    corrections = _corrections_entries(doc_variant)
+    corrections_stamp = corrections[0][0] if corrections else None
+    scope = embedding_correction.scope_of(model, doc_variant)
+    fp = fingerprint_of([(s["name"], s["size"], s["mtime"]) for s in current] + corrections)
     manifest = load_manifest(model, doc_variant)
 
     if manifest is not None and manifest.get("store_fingerprint") == fp:
@@ -461,8 +478,16 @@ def ensure_dense_store(model: str, reporter=None, doc_variant: str | None = None
         for c in compacted
     )
 
-    if manifest is None or not intact:
-        if manifest is not None:
+    # Parts hold corrected vectors, so a correction stored or changed since
+    # they were written means writing them all again from the shards.
+    recorrect = manifest is not None and manifest.get("corrections") != corrections_stamp
+    if manifest is None or not intact or recorrect:
+        if recorrect and intact:
+            _log(
+                f"[DENSE] {label}: the stored corrections changed; rebuilding the dense "
+                f"store from the shards."
+            )
+        elif manifest is not None:
             logger.warning(
                 f"[DENSE] {label}: a compacted shard changed or vanished — the "
                 f"shard store is append-only, so this should not happen. "
@@ -511,6 +536,11 @@ def ensure_dense_store(model: str, reporter=None, doc_variant: str | None = None
                     f"[DENSE] {label}: shard '{shard}' has dim {mat.shape[1]}, "
                     f"store has {dim} — refusing to mix widths."
                 )
+            # Before the part is written and before the sum: both must hold
+            # what readers get.
+            mat, corrected = embedding_correction.correct_stored(mat, versions, scope)
+            if corrected.get("corrected"):
+                _log(f"[DENSE] {label}: corrected in {shard}: {corrected['corrected']}")
             part_name = _part_filename(model, next_part, doc_variant)
             data_io.save_bytes(
                 data=mat.tobytes(), storage_location=STORE_LOCATION, filename=part_name
@@ -627,6 +657,7 @@ def ensure_dense_store(model: str, reporter=None, doc_variant: str | None = None
             "compacted_shards": compacted,
             "mean_sum": [float(v) for v in mean_sum] if mean_sum is not None else None,
             "store_fingerprint": fp,
+            "corrections": corrections_stamp,
             "built_at": pd.Timestamp.now(tz="UTC").isoformat(),
         }
     )
