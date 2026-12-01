@@ -4,18 +4,25 @@ The parquet shards (``recoded/video_embeddings__*.parquet``) are the source of
 truth but are unsuitable for batch-scoped access: each is a single row group
 whose item ids span the whole id space, so reading any subset decodes every
 shard in full (~7.7 GB per read at 2.5M vectors). This module maintains a pure
-**derived cache** per embedding model:
+**derived cache** per scope — one embedding model and one document variant
+(the text the vectors were built from; see :mod:`fyp.analysis.embeddings`).
+``<model>`` in the file names below is the model id for the original "v1"
+text and ``<model>__doc-<variant>`` for any other, so each variant has its own
+sidecar and the original one keeps its files:
 
 * ``embedding_dense__<model>__part<k>.f16`` — raw little-endian float16 rows,
   byte-identical to what the shards store, **one part per compacted shard** in
   compaction order. Parts are immutable; growth is new parts only (GCS blobs
   are not appendable, and 1:1 shard↔part keeps the append O(new)).
 * ``embedding_dense_index__<model>.parquet`` — sorted ``item_id`` → global
-  ``row``. When an item id appears in several shards the LAST occurrence wins,
-  matching ``load_directional_store``'s ``{iid: i}`` dict comprehension.
+  ``row``, with the ``annotation_version`` the vector's text was built from
+  and the vector's ``created_ns``. When an item id has several stored rows
+  (embedded again after its annotation changed version) the NEWEST wins, the
+  same winner ``embeddings.load_embeddings`` picks; superseded rows stay in
+  their part but are no longer indexed.
 * ``embedding_dense_manifest__<model>.json`` — compacted-shard list with a
   size+mtime fingerprint, part boundaries, and the running float64 vector sum
-  (so the exact corpus mean over all compacted rows is available without a
+  over the indexed rows (so the exact corpus mean is available without a
   second pass).
 
 Row vectors are read back via :func:`read_vectors`: ``np.memmap`` in local
@@ -64,25 +71,51 @@ def _safe_model(model: str) -> str:
     return "".join(c if (c.isalnum() or c in "._-") else "_" for c in model)
 
 
-def _manifest_filename(model: str) -> str:
-    return f"{DENSE_MANIFEST_PREFIX}{_safe_model(model)}.json"
+def _variant(model: str, doc_variant: str | None) -> str:
+    """``doc_variant``, or the variant readers get for ``model`` when None."""
+    return embeddings._resolve_scope(model, doc_variant)[1]
 
 
-def _index_filename(model: str) -> str:
-    return f"{DENSE_INDEX_PREFIX}{_safe_model(model)}.parquet"
+def _scope_key(model: str, doc_variant: str | None = None) -> str:
+    """Filesystem-safe name of one scope's sidecar files.
+
+    The original text keeps the bare model id, so sidecars built before
+    variants existed stay valid; any other variant appends ``__doc-<variant>``.
+    """
+    doc_variant = _variant(model, doc_variant)
+    if doc_variant == embeddings.LEGACY_DOC_VARIANT:
+        return _safe_model(model)
+    return f"{_safe_model(model)}__doc-{doc_variant}"
 
 
-def _part_filename(model: str, k: int) -> str:
-    return f"{DENSE_BLOB_PREFIX}{_safe_model(model)}__part{k:04d}.f16"
+def _manifest_filename(model: str, doc_variant: str | None = None) -> str:
+    return f"{DENSE_MANIFEST_PREFIX}{_scope_key(model, doc_variant)}.json"
 
 
-def corpus_mean_filename(model: str) -> str:
-    """Per-model corpus-mean cache filename (shared with session_explorer)."""
-    return f"{CORPUS_MEAN_PREFIX}{_safe_model(model)}.json"
+def _index_filename(model: str, doc_variant: str | None = None) -> str:
+    return f"{DENSE_INDEX_PREFIX}{_scope_key(model, doc_variant)}.parquet"
 
 
-def shard_entries() -> list[tuple[str, int, float]]:
-    """The shard set as sorted ``(name, size, mtime)`` triples.
+def _part_filename(model: str, k: int, doc_variant: str | None = None) -> str:
+    return f"{DENSE_BLOB_PREFIX}{_scope_key(model, doc_variant)}__part{k:04d}.f16"
+
+
+def corpus_mean_filename(model: str, doc_variant: str | None = None) -> str:
+    """Per-scope corpus-mean cache filename (shared with session_explorer)."""
+    return f"{CORPUS_MEAN_PREFIX}{_scope_key(model, doc_variant)}.json"
+
+
+def _active_variant() -> str:
+    """The variant readers get for the active embedding model."""
+    return embeddings._resolve_scope(None, None)[1]
+
+
+def shard_entries(doc_variant: str | None = None) -> list[tuple[str, int, float]]:
+    """One document variant's shard set as sorted ``(name, size, mtime)`` triples.
+
+    ``doc_variant`` None means the variant readers get for the active model.
+    Shards of other variants are not part of the set, so vectors being built
+    from a new text do not disturb anything derived from the current one.
 
     What :func:`store_fingerprint` hashes, exposed so a consumer can record
     the set it was built against and later tell an append (every old triple
@@ -90,8 +123,9 @@ def shard_entries() -> list[tuple[str, int, float]]:
     append-only by contract, so a changed or vanished triple means a compaction
     or a rebuild — either way, everything derived from it must be redone.
     """
+    doc_variant = doc_variant or _active_variant()
     entries = []
-    for shard in sorted(embeddings._list_shards()):
+    for shard in sorted(embeddings._list_shards(doc_variant)):
         st = data_io.stat(storage_location=STORE_LOCATION, filename=shard)
         if st is not None:
             entries.append((shard, int(st.get("size", 0)), float(st.get("mtime", 0.0))))
@@ -105,18 +139,28 @@ def fingerprint_of(entries) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def store_fingerprint() -> str:
-    """Fingerprint of the shard set: sha256 over sorted (name, size, mtime).
+def store_fingerprint(doc_variant: str | None = None) -> str:
+    """Fingerprint of one variant's shard set: sha256 over sorted (name, size, mtime).
 
-    Model-independent by design — shards are shared across models (rows carry
-    per-row ``model`` stamps), so any shard-set change conservatively
-    invalidates every model's derived state.
+    Scoped to the document variant (None = the variant readers get), because a
+    variant's shards are told apart by file name. Within a variant it is
+    model-independent by design — shards are shared across models (rows carry
+    per-row ``model`` stamps), so any change to the variant's shard set
+    conservatively invalidates every model's derived state. Switching readers
+    to another variant changes the fingerprint, which is what makes every
+    consumer rebuild.
     """
-    return fingerprint_of(shard_entries())
+    return fingerprint_of(shard_entries(doc_variant))
 
 
-def save_corpus_mean(model: str, mean: np.ndarray, count: int, store_fp: str | None = None) -> None:
-    """Persist the corpus mean for ``model`` (optionally fingerprint-stamped).
+def save_corpus_mean(
+    model: str,
+    mean: np.ndarray,
+    count: int,
+    store_fp: str | None = None,
+    doc_variant: str | None = None,
+) -> None:
+    """Persist the corpus mean for one scope (optionally fingerprint-stamped).
 
     Args:
         model: Embedding model id the mean was computed over.
@@ -125,9 +169,12 @@ def save_corpus_mean(model: str, mean: np.ndarray, count: int, store_fp: str | N
         store_fp: The shard-set fingerprint the mean corresponds to; None
             (legacy writers) omits the stamp, and a fingerprint-validating
             reader will then refuse the payload.
+        doc_variant: Document variant; None = the one readers get.
     """
+    doc_variant = _variant(model, doc_variant)
     payload = {
         "model": model,
+        "doc_variant": doc_variant,
         "dim": int(mean.shape[0]),
         "count": int(count),
         "mean": [float(v) for v in mean],
@@ -135,12 +182,16 @@ def save_corpus_mean(model: str, mean: np.ndarray, count: int, store_fp: str | N
     if store_fp is not None:
         payload["store_fingerprint"] = store_fp
     data_io.save_json(
-        data=payload, storage_location=STORE_LOCATION, filename=corpus_mean_filename(model)
+        data=payload,
+        storage_location=STORE_LOCATION,
+        filename=corpus_mean_filename(model, doc_variant),
     )
 
 
-def load_corpus_mean(model: str, expected_fp: str | None = None) -> np.ndarray | None:
-    """Load the cached corpus mean for ``model``, or None when absent/stale.
+def load_corpus_mean(
+    model: str, expected_fp: str | None = None, doc_variant: str | None = None
+) -> np.ndarray | None:
+    """Load the cached corpus mean for one scope, or None when absent/stale.
 
     Args:
         model: Embedding model id.
@@ -149,11 +200,12 @@ def load_corpus_mean(model: str, expected_fp: str | None = None) -> np.ndarray |
             (stale mean; recompute). A stale mean silently changes every
             downstream cosine distance, so validation is not optional for
             batched consumers.
+        doc_variant: Document variant; None = the one readers get.
 
     Returns:
         The ``(d,)`` float64 mean, or None.
     """
-    fname = corpus_mean_filename(model)
+    fname = corpus_mean_filename(model, doc_variant)
     if not data_io.exists(storage_location=STORE_LOCATION, filename=fname):
         return None
     payload = data_io.load_json(storage_location=STORE_LOCATION, filename=fname)
@@ -170,10 +222,12 @@ class CorpusMeanDrift(RuntimeError):
 
 @dataclass
 class DenseIndex:
-    """In-memory handle on one model's dense sidecar.
+    """In-memory handle on one scope's dense sidecar.
 
     The only O(corpus) state a batched consumer holds: the sorted id array +
     int32 rows (~27 bytes/vector — 220x smaller than the float32 matrix).
+    ``n_rows`` counts every compacted row, superseded ones included (it is
+    the next free global row); ``len(ids)`` is the number of videos.
     """
 
     model: str
@@ -183,6 +237,11 @@ class DenseIndex:
     rows: np.ndarray  # int32 global rows, aligned with ids
     parts: list  # [{"filename", "start_row", "rows"}, ...]
     store_fp: str
+    doc_variant: str = embeddings.LEGACY_DOC_VARIANT
+    # Aligned with ids when loaded with provenance (load_index(...,
+    # with_provenance=True)): the annotation version each vector's text was
+    # built from (null = stored before versions were recorded).
+    annotation_versions: pa.Array | None = None
 
     def lookup(self, item_ids) -> tuple[np.ndarray, np.ndarray]:
         """Map item ids to global rows.
@@ -201,31 +260,54 @@ class DenseIndex:
         return self.rows[pos_np[found]].astype(np.int64), found
 
 
-def load_manifest(model: str) -> dict | None:
-    """Load the model's dense-store manifest, or None when absent."""
-    fname = _manifest_filename(model)
+def load_manifest(model: str, doc_variant: str | None = None) -> dict | None:
+    """Load one scope's dense-store manifest, or None when absent."""
+    fname = _manifest_filename(model, doc_variant)
     if not data_io.exists(storage_location=STORE_LOCATION, filename=fname):
         return None
     manifest = data_io.load_json(storage_location=STORE_LOCATION, filename=fname)
     return manifest if isinstance(manifest, dict) else None
 
 
-def load_index(model: str) -> DenseIndex | None:
-    """Load the model's id → row index plus part layout.
+def load_index(
+    model: str, doc_variant: str | None = None, with_provenance: bool = False
+) -> DenseIndex | None:
+    """Load one scope's id → row index plus part layout.
+
+    Args:
+        model: Embedding model id.
+        doc_variant: Document variant; None = the one readers get.
+        with_provenance: Also load each vector's ``annotation_version`` into
+            :attr:`DenseIndex.annotation_versions` (aligned with ``ids``), for
+            a consumer that treats vectors differently by annotation version.
 
     Returns:
         A :class:`DenseIndex`, or None when the dense store is not built.
     """
-    manifest = load_manifest(model)
-    if manifest is None:
+    doc_variant = _variant(model, doc_variant)
+    manifest = load_manifest(model, doc_variant)
+    if manifest is None or manifest.get("dim") is None:
         return None
+    columns = ["item_id", "row"] + ([embeddings.ANNOTATION_VERSION_COL] if with_provenance else [])
     idx_df = data_io.load_parquet_selective(
-        storage_location=STORE_LOCATION, filename=_index_filename(model), columns=["item_id", "row"]
+        storage_location=STORE_LOCATION,
+        filename=_index_filename(model, doc_variant),
+        columns=columns,
     )
     if idx_df is None:
         return None
     ids = pa.array(idx_df["item_id"].astype(str).tolist(), type=pa.string())
     rows = idx_df["row"].to_numpy(dtype=np.int32)
+    versions = None
+    if with_provenance:
+        if embeddings.ANNOTATION_VERSION_COL in idx_df.columns:
+            versions = pa.array(
+                idx_df[embeddings.ANNOTATION_VERSION_COL].astype("string").to_numpy(dtype=object),
+                type=pa.string(),
+                from_pandas=True,
+            )
+        else:
+            versions = pa.nulls(len(idx_df), type=pa.string())
     return DenseIndex(
         model=model,
         dim=int(manifest["dim"]),
@@ -234,13 +316,47 @@ def load_index(model: str) -> DenseIndex | None:
         rows=rows,
         parts=list(manifest.get("parts", [])),
         store_fp=str(manifest.get("store_fingerprint", "")),
+        doc_variant=doc_variant,
+        annotation_versions=versions,
     )
 
 
-def _shard_state() -> list[dict]:
-    """Current (name, size, mtime, ...) state of every shard, sorted by name."""
+def dense_provenance(model: str | None = None, doc_variant: str | None = None) -> pd.DataFrame:
+    """Where each vector of the dense store came from, one row per video.
+
+    The dense-store counterpart of :func:`embeddings.embedding_provenance`:
+    the same videos and versions, plus each vector's global ``row`` in the
+    dense parts, so a step that works on the dense store can treat vectors
+    by the annotation version their text was built from.
+
+    Args:
+        model: Embedding model id; None = the active backend's.
+        doc_variant: Document variant; None = the one readers get.
+
+    Returns:
+        A frame with ``item_id`` (sorted), ``row``, ``annotation_version`` (NA
+        when stored before versions were recorded, "" when the annotation
+        carried none) and ``doc_variant``. Empty when no dense store exists.
+    """
+    model, doc_variant = embeddings._resolve_scope(model, doc_variant)
+    index = load_index(model, doc_variant, with_provenance=True)
+    n = 0 if index is None else len(index.ids)
+    return pd.DataFrame(
+        {
+            "item_id": pd.array(index.ids.to_pylist() if n else [], dtype="string[pyarrow]"),
+            "row": pd.array(index.rows if n else [], dtype="int32[pyarrow]"),
+            embeddings.ANNOTATION_VERSION_COL: pd.array(
+                index.annotation_versions.to_pylist() if n else [], dtype="string[pyarrow]"
+            ),
+            "doc_variant": pd.array([doc_variant] * n, dtype="string[pyarrow]"),
+        }
+    )
+
+
+def _shard_state(doc_variant: str) -> list[dict]:
+    """Current (name, size, mtime, ...) state of a variant's shards, sorted by name."""
     out = []
-    for shard in sorted(embeddings._list_shards()):
+    for shard in sorted(embeddings._list_shards(doc_variant)):
         st = data_io.stat(storage_location=STORE_LOCATION, filename=shard)
         if st is not None:
             out.append(
@@ -253,23 +369,50 @@ def _shard_state() -> list[dict]:
     return out
 
 
-def _load_shard_for_model(shard: str, model: str):
-    """One shard's (item_ids, float16 matrix) for ``model`` (possibly empty)."""
+def _load_shard_for_scope(shard: str, model: str, doc_variant: str):
+    """One shard's rows for a scope (possibly empty).
+
+    Returns:
+        ``(item_ids, float16 matrix, annotation_versions, created_ns)`` — the
+        last two aligned with the ids: the annotation version each vector's
+        text was built from (NA when unstamped) and its ``created_at`` as
+        int64 nanoseconds. ``([], None, [], [])`` when the shard holds nothing
+        for the scope.
+    """
     df = data_io.load_parquet_selective(
-        storage_location=STORE_LOCATION, filename=shard, columns=["item_id", "embedding", "model"]
+        storage_location=STORE_LOCATION,
+        filename=shard,
+        columns=[
+            "item_id",
+            "embedding",
+            "model",
+            "doc_variant",
+            embeddings.ANNOTATION_VERSION_COL,
+            "created_at",
+        ],
     )
     if df is None or len(df) == 0:
-        return [], None
-    df = df[embeddings._model_mask(df, model)]
+        return [], None, [], []
+    df = df[embeddings._scope_mask(df, model, doc_variant)]
     if len(df) == 0:
-        return [], None
+        return [], None, [], []
     ids = df["item_id"].astype(str).tolist()
     mat = embeddings.decode_embeddings_arrow(df["embedding"], dtype=np.float16)
-    return ids, mat
+    if embeddings.ANNOTATION_VERSION_COL in df.columns:
+        versions = df[embeddings.ANNOTATION_VERSION_COL].astype("string").to_numpy(dtype=object)
+    else:
+        versions = np.full(len(df), pd.NA, dtype=object)
+    return ids, mat, versions, embeddings._created_ns(df)
 
 
-def ensure_dense_store(model: str, reporter=None) -> dict:
-    """Build or extend the model's dense sidecar; idempotent and O(new shards).
+_INDEX_COLUMNS = ["item_id", "row", embeddings.ANNOTATION_VERSION_COL, "created_ns"]
+# Superseded rows are read back in blocks of this many to take them out of the
+# running vector sum (float64, so a block is rows x dim x 8 bytes).
+_SUPERSEDED_BLOCK = 4096
+
+
+def ensure_dense_store(model: str, reporter=None, doc_variant: str | None = None) -> dict:
+    """Build or extend one scope's dense sidecar; idempotent and O(new shards).
 
     Compares the manifest's compacted-shard list against the store. Fresh →
     no-op. New shards only (every compacted shard still present with the same
@@ -278,11 +421,14 @@ def ensure_dense_store(model: str, reporter=None) -> dict:
     append-only; a mutated shard means that invariant broke).
 
     Also maintains the manifest's running float64 vector sum and persists the
-    exact corpus mean via :func:`save_corpus_mean`, fingerprint-stamped.
+    exact corpus mean via :func:`save_corpus_mean`, fingerprint-stamped. The
+    sum and the mean cover the indexed rows only: when a video is embedded
+    again, its older vector is taken out of the sum as its newer one comes in.
 
     Args:
         model: Embedding model id.
         reporter: Optional status reporter for progress logs.
+        doc_variant: Document variant; None = the one readers get.
 
     Returns:
         The up-to-date manifest dict.
@@ -294,9 +440,14 @@ def ensure_dense_store(model: str, reporter=None) -> dict:
         else:
             logger.info(msg)
 
-    current = _shard_state()
-    fp = store_fingerprint()
-    manifest = load_manifest(model)
+    doc_variant = _variant(model, doc_variant)
+    label = (
+        model if doc_variant == embeddings.LEGACY_DOC_VARIANT else f"{model} (text {doc_variant})"
+    )
+    index_file = _index_filename(model, doc_variant)
+    current = _shard_state(doc_variant)
+    fp = fingerprint_of([(s["name"], s["size"], s["mtime"]) for s in current])
+    manifest = load_manifest(model, doc_variant)
 
     if manifest is not None and manifest.get("store_fingerprint") == fp:
         return manifest
@@ -313,7 +464,7 @@ def ensure_dense_store(model: str, reporter=None) -> dict:
     if manifest is None or not intact:
         if manifest is not None:
             logger.warning(
-                f"[DENSE] {model}: a compacted shard changed or vanished — the "
+                f"[DENSE] {label}: a compacted shard changed or vanished — the "
                 f"shard store is append-only, so this should not happen. "
                 f"Rebuilding the dense store from scratch."
             )
@@ -321,8 +472,10 @@ def ensure_dense_store(model: str, reporter=None) -> dict:
             data_io.remove(storage_location=STORE_LOCATION, filename=part["filename"])
         manifest = {
             "model": model,
+            "doc_variant": doc_variant,
             "dim": None,
             "n_rows": 0,
+            "n_live": 0,
             "parts": [],
             "compacted_shards": [],
             "mean_sum": None,
@@ -333,6 +486,8 @@ def ensure_dense_store(model: str, reporter=None) -> dict:
     new_shards = [s for s in current if s["name"] not in done_names]
 
     n_rows = int(manifest["n_rows"])
+    # Manifests written before superseded rows were tracked summed every row.
+    n_live = int(manifest.get("n_live", n_rows))
     dim = manifest["dim"]
     mean_sum = (
         np.asarray(manifest["mean_sum"], dtype=np.float64) if manifest.get("mean_sum") else None
@@ -345,7 +500,7 @@ def ensure_dense_store(model: str, reporter=None) -> dict:
 
     for state in new_shards:
         shard = state["name"]
-        ids, mat = _load_shard_for_model(shard, model)
+        ids, mat, versions, created_ns = _load_shard_for_scope(shard, model, doc_variant)
         entry = dict(state)
         entry["rows"] = len(ids)
         if ids:
@@ -353,10 +508,10 @@ def ensure_dense_store(model: str, reporter=None) -> dict:
                 dim = int(mat.shape[1])
             elif mat.shape[1] != dim:
                 raise ValueError(
-                    f"[DENSE] {model}: shard '{shard}' has dim {mat.shape[1]}, "
+                    f"[DENSE] {label}: shard '{shard}' has dim {mat.shape[1]}, "
                     f"store has {dim} — refusing to mix widths."
                 )
-            part_name = _part_filename(model, next_part)
+            part_name = _part_filename(model, next_part, doc_variant)
             data_io.save_bytes(
                 data=mat.tobytes(), storage_location=STORE_LOCATION, filename=part_name
             )
@@ -364,52 +519,110 @@ def ensure_dense_store(model: str, reporter=None) -> dict:
             entry["start_row"] = n_rows
             id_frames.append(
                 pd.DataFrame(
-                    {"item_id": ids, "row": np.arange(n_rows, n_rows + len(ids), dtype=np.int32)}
+                    {
+                        "item_id": ids,
+                        "row": np.arange(n_rows, n_rows + len(ids), dtype=np.int32),
+                        embeddings.ANNOTATION_VERSION_COL: versions,
+                        "created_ns": created_ns,
+                    }
                 )
             )
             s = mat.sum(axis=0, dtype=np.float64)
             mean_sum = s if mean_sum is None else mean_sum + s
             n_rows += len(ids)
+            n_live += len(ids)
             next_part += 1
-            _log(f"[DENSE] {model}: compacted {shard} ({len(ids):,} rows)")
+            _log(f"[DENSE] {label}: compacted {shard} ({len(ids):,} rows)")
         compacted.append(entry)
         del mat
 
-    # Index: existing rows + new, last-occurrence-wins, sorted by item_id
-    # (parity with load_directional_store's {iid: i} dict — last wins).
+    # Index: existing rows + new, one row per item_id — the newest vector wins
+    # (embeddings.latest_row_mask, the rule load_embeddings applies), sorted
+    # by item_id.
     if (
         id_frames
         or manifest.get("n_rows", 0) != n_rows
-        or not data_io.exists(storage_location=STORE_LOCATION, filename=_index_filename(model))
+        or not data_io.exists(storage_location=STORE_LOCATION, filename=index_file)
     ):
         old_idx = None
         if manifest.get("n_rows", 0) and data_io.exists(
-            storage_location=STORE_LOCATION, filename=_index_filename(model)
+            storage_location=STORE_LOCATION, filename=index_file
         ):
             old_idx = data_io.load_parquet_selective(
-                storage_location=STORE_LOCATION,
-                filename=_index_filename(model),
-                columns=["item_id", "row"],
+                storage_location=STORE_LOCATION, filename=index_file, columns=_INDEX_COLUMNS
+            )
+            # An index written before provenance was kept has ids and rows only.
+            old_idx = pd.DataFrame(
+                {
+                    "item_id": old_idx["item_id"].astype(str).to_numpy(dtype=object),
+                    "row": old_idx["row"].to_numpy(dtype=np.int32),
+                    embeddings.ANNOTATION_VERSION_COL: (
+                        old_idx[embeddings.ANNOTATION_VERSION_COL]
+                        .astype("string")
+                        .to_numpy(dtype=object)
+                        if embeddings.ANNOTATION_VERSION_COL in old_idx.columns
+                        else np.full(len(old_idx), pd.NA, dtype=object)
+                    ),
+                    "created_ns": (
+                        old_idx["created_ns"].to_numpy(dtype=np.int64)
+                        if "created_ns" in old_idx.columns
+                        else np.full(len(old_idx), np.iinfo(np.int64).min, dtype=np.int64)
+                    ),
+                }
             )
         frames = ([old_idx] if old_idx is not None else []) + id_frames
         if frames:
             idx = pd.concat(frames, ignore_index=True)
-            # Later global rows shadow earlier ones for a duplicated id.
-            idx = idx.sort_values("row", kind="stable")
-            idx = idx[~idx["item_id"].duplicated(keep="last")]
-            idx = idx.sort_values("item_id", kind="stable")
-            idx = idx.astype({"item_id": "string[pyarrow]", "row": "int32[pyarrow]"})
+            # Rows are numbered in compaction order, so sorting on them gives
+            # latest_row_mask its tie-break: the later-compacted row wins.
+            idx = idx.sort_values("row", kind="stable").reset_index(drop=True)
+            keep = embeddings.latest_row_mask(
+                idx["item_id"].to_numpy(dtype=object), idx["created_ns"].to_numpy(dtype=np.int64)
+            )
+            superseded = idx.loc[~keep, "row"].to_numpy(dtype=np.int64)
+            if len(superseded) and mean_sum is not None:
+                # Take the superseded vectors out of the running sum, so the
+                # corpus mean stays the mean of the vectors readers get.
+                handle = DenseIndex(
+                    model=model,
+                    dim=int(dim),
+                    n_rows=n_rows,
+                    ids=pa.array([], type=pa.string()),
+                    rows=np.empty(0, dtype=np.int32),
+                    parts=parts,
+                    store_fp=fp,
+                    doc_variant=doc_variant,
+                )
+                for start in range(0, len(superseded), _SUPERSEDED_BLOCK):
+                    block = read_vectors(
+                        model, superseded[start : start + _SUPERSEDED_BLOCK], handle
+                    )
+                    mean_sum = mean_sum - block.sum(axis=0, dtype=np.float64)
+                n_live -= len(superseded)
+                _log(
+                    f"[DENSE] {label}: {len(superseded):,} older vector(s) superseded by a "
+                    f"newer one for the same video"
+                )
+            idx = idx[keep].sort_values("item_id", kind="stable")
+            idx = idx.astype(
+                {
+                    "item_id": "string[pyarrow]",
+                    "row": "int32[pyarrow]",
+                    embeddings.ANNOTATION_VERSION_COL: "string[pyarrow]",
+                    "created_ns": "int64[pyarrow]",
+                }
+            )
             data_io.save_parquet(
-                df=idx.reset_index(drop=True),
-                storage_location=STORE_LOCATION,
-                filename=_index_filename(model),
+                df=idx.reset_index(drop=True), storage_location=STORE_LOCATION, filename=index_file
             )
 
     manifest.update(
         {
             "model": model,
+            "doc_variant": doc_variant,
             "dim": int(dim) if dim is not None else None,
             "n_rows": n_rows,
+            "n_live": n_live,
             "parts": parts,
             "compacted_shards": compacted,
             "mean_sum": [float(v) for v in mean_sum] if mean_sum is not None else None,
@@ -418,13 +631,15 @@ def ensure_dense_store(model: str, reporter=None) -> dict:
         }
     )
     data_io.save_json(
-        data=manifest, storage_location=STORE_LOCATION, filename=_manifest_filename(model)
+        data=manifest,
+        storage_location=STORE_LOCATION,
+        filename=_manifest_filename(model, doc_variant),
     )
 
-    if mean_sum is not None and n_rows:
-        save_corpus_mean(model, mean_sum / n_rows, n_rows, store_fp=fp)
+    if mean_sum is not None and n_live:
+        save_corpus_mean(model, mean_sum / n_live, n_live, store_fp=fp, doc_variant=doc_variant)
     _log(
-        f"[DENSE] {model}: dense store up to date — {n_rows:,} rows, "
+        f"[DENSE] {label}: dense store up to date — {n_live:,} videos in {n_rows:,} rows, "
         f"{len(parts)} part(s), dim={dim}"
     )
     return manifest
@@ -453,15 +668,14 @@ def _fetch_part_bytes(filename: str) -> bytes | bytearray:
 CACHE_MIN_PART_DENSITY = 0.01
 
 
-def _cached_part_if_present(model: str, part: dict, store_fp: str, dim: int) -> str | None:
+def _cached_part_if_present(scope_key: str, part: dict, store_fp: str, dim: int) -> str | None:
     """Local path of a dense part if the cache already holds it intact, else None.
 
     The presence probe :func:`_cached_part_path` uses before downloading, split
     out so :func:`read_vectors` can prefer a warm part without triggering a
     fetch for a cold one.
     """
-    safe = _safe_model(model)
-    root = os.path.join(_dense_cache_dir(), safe, (store_fp or "nofp")[:16])
+    root = os.path.join(_dense_cache_dir(), scope_key, (store_fp or "nofp")[:16])
     path = os.path.join(root, part["filename"])
     expected = int(part["rows"]) * dim * 2
     if os.path.exists(path) and os.path.getsize(path) == expected:
@@ -469,7 +683,7 @@ def _cached_part_if_present(model: str, part: dict, store_fp: str, dim: int) -> 
     return None
 
 
-def _cached_part_path(model: str, part: dict, store_fp: str, dim: int) -> str:
+def _cached_part_path(scope_key: str, part: dict, store_fp: str, dim: int) -> str:
     """Local path of one dense part, downloading it into the cache if absent.
 
     Why a whole-part cache exists next to the ranged reads: a sessions link
@@ -479,17 +693,18 @@ def _cached_part_path(model: str, part: dict, store_fp: str, dim: int) -> str:
     instance serves many links in a row, so paying that once per instance
     and memory-mapping thereafter takes the phase to ~0 for every later link.
 
-    Layout: ``<cache>/<model>/<fingerprint>/<part filename>``. Parts under one
+    Layout: ``<cache>/<scope key>/<fingerprint>/<part filename>`` (the scope
+    key is the model id, plus the document variant when not "v1"). Parts under one
     store fingerprint are immutable (a shard-set change rebuilds or appends
     under a new fingerprint), so a present file is trusted after a size check;
     other fingerprints' directories for the model are evicted so the cache
     holds one store at a time. Downloads go to a temp file and are renamed
     into place, so a concurrent reader never sees a partial part.
     """
-    path = _cached_part_if_present(model, part, store_fp, dim)
+    path = _cached_part_if_present(scope_key, part, store_fp, dim)
     if path is not None:
         return path
-    safe = _safe_model(model)
+    safe = scope_key
     root = os.path.join(_dense_cache_dir(), safe, (store_fp or "nofp")[:16])
     path = os.path.join(root, part["filename"])
     expected = int(part["rows"]) * dim * 2
@@ -538,7 +753,8 @@ def read_vectors(
     Args:
         model: Embedding model id.
         rows: Global row numbers (any order, duplicates allowed).
-        index: The model's :class:`DenseIndex` (for dim + part layout).
+        index: The scope's :class:`DenseIndex` (for dim + part layout; its
+            ``doc_variant`` says which variant's parts these are).
         dtype: Output dtype (vectors are stored float16).
         coalesce_bytes: GCS-mode gap threshold.
         local_cache: GCS mode: serve parts from the whole-part cache.
@@ -552,6 +768,7 @@ def read_vectors(
     out = np.empty((len(rows), dim), dtype=dtype)
     if len(rows) == 0:
         return out
+    scope_key = _scope_key(model, index.doc_variant)
 
     order = np.argsort(rows, kind="stable")
     starts = np.array([p["start_row"] for p in index.parts], dtype=np.int64)
@@ -576,10 +793,10 @@ def read_vectors(
         if mode == "gcs" and local_cache:
             # A warm part is free; a cold one is only worth downloading whole
             # when this call wants a real share of it (CACHE_MIN_PART_DENSITY).
-            warm = _cached_part_if_present(model, part, index.store_fp, dim)
+            warm = _cached_part_if_present(scope_key, part, index.store_fp, dim)
             wanted_share = len(local) / max(1, int(part["rows"]))
             if warm is not None or wanted_share >= CACHE_MIN_PART_DENSITY:
-                primary = warm or _cached_part_path(model, part, index.store_fp, dim)
+                primary = warm or _cached_part_path(scope_key, part, index.store_fp, dim)
                 mode = "local"
             else:
                 sparse_skipped += 1
@@ -638,9 +855,9 @@ def _read_part_ranged(
 
 
 def get_corpus_mean(
-    model: str, expected_fp: str | None = None, reporter=None
+    model: str, expected_fp: str | None = None, reporter=None, doc_variant: str | None = None
 ) -> tuple[np.ndarray, int, str]:
-    """The validated global corpus mean for ``model``.
+    """The validated global corpus mean for one scope.
 
     Args:
         model: Embedding model id.
@@ -648,21 +865,26 @@ def get_corpus_mean(
             :class:`CorpusMeanDrift` when the store moved (e.g. an
             embeddings_refresh appended a shard mid-chain).
         reporter: Optional status reporter for a rebuild's progress.
+        doc_variant: Document variant; None = the one readers get.
 
     Returns:
-        ``(mean, count, fingerprint)``.
+        ``(mean, count, fingerprint)``. ``count`` is the number of rows in
+        the dense store (the next free global row), which exceeds the number
+        of videos by the superseded rows; the mean covers the videos only.
     """
-    fp = store_fingerprint()
+    doc_variant = _variant(model, doc_variant)
+    fp = store_fingerprint(doc_variant)
     if expected_fp is not None and fp != expected_fp:
         raise CorpusMeanDrift(
             f"embedding store changed (fingerprint {expected_fp[:12]} -> "
             f"{fp[:12]}) — the pinned corpus mean no longer matches"
         )
-    mean = load_corpus_mean(model, expected_fp=fp)
+    mean = load_corpus_mean(model, expected_fp=fp, doc_variant=doc_variant)
     if mean is None:
-        manifest = ensure_dense_store(model, reporter=reporter)
+        manifest = ensure_dense_store(model, reporter=reporter, doc_variant=doc_variant)
         if not manifest.get("n_rows") or not manifest.get("mean_sum"):
             raise ValueError(f"[DENSE] {model}: no vectors in store")
-        mean = np.asarray(manifest["mean_sum"], dtype=np.float64) / manifest["n_rows"]
-    count = load_manifest(model).get("n_rows", 0)
+        live = int(manifest.get("n_live", manifest["n_rows"]))
+        mean = np.asarray(manifest["mean_sum"], dtype=np.float64) / live
+    count = (load_manifest(model, doc_variant) or {}).get("n_rows", 0)
     return mean, int(count), fp

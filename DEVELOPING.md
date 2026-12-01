@@ -345,7 +345,7 @@ foryou-research/
 │       ├── calc_collection_stats.py  # Donation-level statistics
 │       ├── activity_analysis.py # Activity-based analysis
 │       ├── embeddings.py        # Dense embeddings for annotated videos (model-scoped shard store)
-│       ├── embedding_store.py   # Random-access dense sidecar over the shards (float16 parts, id index, corpus mean)
+│       ├── embedding_store.py   # Random-access dense sidecar over the shards, per model and text (float16 parts, id index with provenance, corpus mean)
 │       ├── embedding_backends/  # EmbeddingBackend ABC + registry: gemini / qwen_api / qwen_local
 │       ├── video_map.py         # Niche clustering + 2D semantic map + per-video typicality/isolation percentiles
 │       ├── sessions/            # Sessions tab build: inputs, segmentation, refresh plan, publishing

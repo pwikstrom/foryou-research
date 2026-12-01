@@ -19,13 +19,26 @@ Design notes:
     * Each vector is stored as float16 raw bytes in a binary column
       (``dim * 2`` bytes/row) — about half the size of float32 lists and a
       clean round-trip through :mod:`fyp.core.data_io`.
-    * The store is **model-scoped**: every row carries the ``model`` and
-      ``dim`` that produced it, and all readers filter to one model. Switching
-      the embedding backend therefore re-embeds the corpus under the new model
-      into new shards while the old model's shards stay untouched — switching
-      back costs nothing.
+    * The store is **scoped by model and by document variant**: every row
+      carries the ``model`` and ``dim`` that produced it and the
+      ``doc_variant`` (the text it was built from), and all readers filter to
+      one model and one variant. Switching the embedding backend or the text
+      therefore re-embeds the corpus into new shards while the old shards
+      stay untouched. Shards of the original text ("v1") keep their original
+      file names; every other variant has its own file-name prefix, so code
+      that predates variants never sees them.
+    * Each row also records the ``annotation_version`` of the annotation its
+      text was built from. A video whose preferred annotation later changes
+      version is embedded again, and readers take the newest row per video.
+    * Readers follow the **active** variant, the writer the **build** variant
+      (``[embedding] doc_variant``). They differ only while a store built from
+      an older text is being replaced: readers stay on the old vectors until
+      the new variant covers the corpus, then switch in one step (see
+      :func:`active_doc_variant`).
 """
 
+import re
+import time
 import uuid
 
 import numpy as np
@@ -34,6 +47,7 @@ import pyarrow as pa
 
 import fyp.core.data_io as data_io
 from fyp.analysis.embedding_backends import active_backend_name, get_backend
+from fyp.core.fyp_config import get_config
 from fyp.core.logging_setup import get_logger
 
 logger = get_logger(__name__)
@@ -41,8 +55,12 @@ logger = get_logger(__name__)
 
 # Store layout in the "recoded" named location.
 STORE_LOCATION = "recoded"
-SHARD_PREFIX = "video_embeddings__"
+SHARD_BASE = "video_embeddings"
+SHARD_PREFIX = f"{SHARD_BASE}__"  # shards of the original ("v1") text
 SHARD_SUFFIX = ".parquet"
+# Which variant readers follow, per model, once a store has been switched
+# from one text to another (see active_doc_variant / switch_doc_variant).
+VARIANT_RECORD_FILE = "embedding_doc_variant.json"
 ANNOTATIONS_FILE = "machine_annotations_recoded.parquet"
 SCRAPES_FILE = "scrapes_recoded.parquet"
 
@@ -79,6 +97,20 @@ ANNO_DOC_COLS_V2 = ANNO_DOC_COLS + [
 ]
 SCRAPE_DOC_COLS_V2 = SCRAPE_DOC_COLS + ["desc_not_hashtags"]
 
+# Columns for the "h" document (see build_document_h), the text the
+# session-dynamics paper settled on: the v1 fields plus symbols/brands and the
+# dominant on-screen gender/ethnicity. Scrape columns are the v1 ones.
+ANNO_DOC_COLS_H = ANNO_DOC_COLS + [
+    "symbols_and_brands",
+    "main_gender",
+    "main_ethnicity",
+]
+SCRAPE_DOC_COLS_H = SCRAPE_DOC_COLS
+
+# The annotation column recording which annotation version a row came from;
+# stamped on every stored vector (see _write_shard).
+ANNOTATION_VERSION_COL = "annotation_version"
+
 # Per-field character caps keep each document well under the model's
 # per-instance token limit and stop any single long transcript / overlay list
 # from dominating the vector.
@@ -95,6 +127,34 @@ _CAP_SHORT = 120
 _CAP_SPOKEN_V2 = 300
 _CAP_DESC_V2 = 300
 _CAP_SYMBOLS_V2 = 150
+
+# "h" document caps: transcript 300, symbols/brands 150, gender 40, ethnicity 60.
+_CAP_SPOKEN_H = 300
+_CAP_SYMBOLS_H = 150
+_CAP_GENDER_H = 40
+_CAP_ETHNICITY_H = 60
+
+# Values that mean "nothing" in the People line of the "h" document. A value
+# is compared after its whitespace, dashes (hyphen-minus, U+2010 to U+2015,
+# U+2212), quotes, brackets and punctuation are folded to single spaces,
+# stripped and lowercased.
+_H_FOLD = re.compile("[\\s\\-\u2010-\u2015\u2212\"'`{}\\[\\]().,;:!?]+")
+_H_NOTHING = frozenset(
+    {
+        "",
+        "none",
+        "n/a",
+        "na",
+        "nan",
+        "null",
+        "unable to detect",
+        "unknown",
+        "unclear",
+        "nothing",
+        "no",
+        "other category",
+    }
+)
 
 
 def active_embedding_backend():
@@ -202,26 +262,132 @@ def build_document_v2(row: pd.Series) -> str:
     )
 
 
+def _is_listlike(value) -> bool:
+    """True for a list/array annotation cell (not a string, not missing)."""
+    return value is not None and hasattr(value, "__len__") and not isinstance(value, str)
+
+
+def _h_nothing(value) -> bool:
+    """True when a People value of the "h" document means "nothing".
+
+    Missing, empty, a dash in any form, ``unable to detect``, ``other
+    category`` and the like (see :data:`_H_NOTHING`).
+    """
+    if value is None or value is pd.NA:
+        return True
+    try:
+        if pd.isna(value):
+            return True
+    except (TypeError, ValueError):
+        pass
+    return _H_FOLD.sub(" ", str(value)).strip().lower() in _H_NOTHING
+
+
+def _h_present(value, cap: int) -> str | None:
+    """A capped, stripped People value, or None when it means "nothing"."""
+    if _h_nothing(value):
+        return None
+    return _text(value, cap).strip() or None
+
+
+def document_lines_h(row) -> dict:
+    """The labelled lines of the "h" document, in order (label -> content).
+
+    Args:
+        row: A mapping or Series carrying :data:`ANNO_DOC_COLS_H` and
+            :data:`SCRAPE_DOC_COLS_H`.
+
+    Returns:
+        An ordered dict of eight or nine lines; ``People`` is absent when
+        neither gender nor ethnicity carries a value.
+    """
+    raw_symbols = row.get("symbols_and_brands")
+    symbols = _list(raw_symbols, _CAP_SYMBOLS_H).strip() if _is_listlike(raw_symbols) else ""
+    people = "; ".join(
+        part
+        for part in (
+            _h_present(row.get("main_gender"), _CAP_GENDER_H),
+            _h_present(row.get("main_ethnicity"), _CAP_ETHNICITY_H),
+        )
+        if part
+    )
+    lines = {
+        "Story": _text(row.get("video_story"), _CAP_STORY),
+        "Activity": f"{_text(row.get('main_activity'), 40)}; {_text(row.get('type_of_story'), 40)}",
+        "Spoken": _text(row.get("transcript_no_repetitions"), _CAP_SPOKEN_H) or "(none)",
+        "On-screen text": _list(row.get("text_overlays"), _CAP_OVERLAYS) or "(none)",
+        "Objects": _list(row.get("objects"), _CAP_OBJECTS),
+        "Symbols/brands": symbols or "(none)",
+    }
+    if people:
+        lines["People"] = people
+    lines["Sounds/music"] = (
+        f"{_list(row.get('notable_sounds'), _CAP_SHORT)}; "
+        f"{_list(row.get('background_music'), 60)}; "
+        f"{_text(row.get('music_title'), 80)}"
+    )
+    lines["Hashtags"] = _list(row.get("desc_hashtags"), _CAP_HASHTAGS)
+    return lines
+
+
+def build_document_h(row: pd.Series) -> str:
+    """The "h" document: the text the Hub embeds.
+
+    It is the text the session-dynamics paper settled on ("version H"), so the
+    Hub's vectors and the paper's are built from the same words. Compared with
+    :func:`build_document` (the original "v1" text):
+
+    * the transcript is cut to 300 characters instead of 800, so spoken word
+      stops outweighing the short visual fields;
+    * a ``Symbols/brands`` line follows ``Objects`` (150 characters; ``(none)``
+      when the list is empty or missing);
+    * a ``People`` line follows it: main gender (40 characters) and main
+      ethnicity (60), joined by ``"; "``. A value that means "nothing"
+      (missing, a dash, ``unable to detect``, ``other category``...) is left
+      out, and the whole line is left out when both are.
+
+    Args:
+        row: A row carrying :data:`ANNO_DOC_COLS_H` and
+            :data:`SCRAPE_DOC_COLS_H`.
+
+    Returns:
+        The assembled document string (eight or nine labelled lines).
+    """
+    return "\n".join(f"{label}: {content}" for label, content in document_lines_h(row).items())
+
+
 # Document variants: name -> (builder, annotation columns, scrape columns).
-# "v1" is the live document; experimental variants embed under a
-# "<model>+doc<variant>" store key and never touch the live space.
+# "h" is the text the Hub embeds; "v1" is the original text, kept so its
+# stored vectors stay readable; "v2" is a retired experiment (its pilot
+# stamped vectors under a "<model>+docv2" model key).
 DOC_VARIANTS = {
     "v1": (build_document, ANNO_DOC_COLS, SCRAPE_DOC_COLS),
     "v2": (build_document_v2, ANNO_DOC_COLS_V2, SCRAPE_DOC_COLS_V2),
+    "h": (build_document_h, ANNO_DOC_COLS_H, SCRAPE_DOC_COLS_H),
 }
 
+# The variant of every vector stored before variants existed (rows without a
+# ``doc_variant`` stamp, in shards with the original file-name prefix).
+LEGACY_DOC_VARIANT = "v1"
+# The variant new vectors are built from unless ``[embedding] doc_variant``
+# says otherwise.
+DEFAULT_DOC_VARIANT = "h"
 
-def build_documents(df: pd.DataFrame, variant: str = "v1") -> pd.Series:
+
+def build_documents(df: pd.DataFrame, variant: str | None = None) -> pd.Series:
     """Build labelled embedding documents for every row of ``df``.
 
     Args:
         df: Merged annotation+scrape frame containing the document columns.
-        variant: Document variant name from :data:`DOC_VARIANTS`.
+        variant: Document variant name from :data:`DOC_VARIANTS`; None = the
+            build variant (:func:`build_doc_variant`).
 
     Returns:
         A string Series aligned to ``df.index``.
     """
-    builder = DOC_VARIANTS[variant][0]
+    builder = DOC_VARIANTS[variant or build_doc_variant()][0]
+    if len(df) == 0:
+        return pd.Series([], index=df.index, dtype=object)
     return df.apply(builder, axis=1)
 
 
@@ -319,13 +485,155 @@ def decode_embeddings_arrow(
     return out
 
 
-def _list_shards() -> list[str]:
-    """Return the filenames of all embedding shards in the store."""
+_VARIANT_NAME = re.compile(r"^[a-z0-9]+$")
+
+
+def _check_variant(doc_variant: str) -> str:
+    """Return ``doc_variant`` if it names a known document variant, else raise."""
+    if doc_variant not in DOC_VARIANTS or not _VARIANT_NAME.match(doc_variant):
+        raise ValueError(
+            f"Unknown embedding document variant: {doc_variant!r} (known: {sorted(DOC_VARIANTS)})"
+        )
+    return doc_variant
+
+
+def _embedding_cf() -> dict:
+    """The ``[embedding]`` config block (empty when absent)."""
+    block = get_config().get("embedding", {})
+    return block if isinstance(block, dict) else {}
+
+
+def build_doc_variant() -> str:
+    """The document variant new vectors are built from.
+
+    ``[embedding] doc_variant`` in the config; :data:`DEFAULT_DOC_VARIANT`
+    when unset.
+
+    Returns:
+        A variant name from :data:`DOC_VARIANTS`.
+    """
+    return _check_variant(str(_embedding_cf().get("doc_variant") or DEFAULT_DOC_VARIANT))
+
+
+def shard_prefix(doc_variant: str) -> str:
+    """File-name prefix of the shards holding ``doc_variant``'s vectors.
+
+    The original text keeps the original prefix (``video_embeddings__``);
+    every other variant gets ``video_embeddings_<variant>__``, which the
+    original prefix does not match, so a shard file holds one variant only
+    and an install running older code never reads a newer text's vectors.
+    """
+    _check_variant(doc_variant)
+    if doc_variant == LEGACY_DOC_VARIANT:
+        return SHARD_PREFIX
+    return f"{SHARD_BASE}_{doc_variant}__"
+
+
+def _list_shards(doc_variant: str = LEGACY_DOC_VARIANT) -> list[str]:
+    """Return the filenames of the embedding shards of one document variant."""
+    prefix = shard_prefix(doc_variant)
     return [
         fn
         for fn in data_io.listdir(storage_location=STORE_LOCATION)
-        if fn.startswith(SHARD_PREFIX) and fn.endswith(SHARD_SUFFIX)
+        if fn.startswith(prefix) and fn.endswith(SHARD_SUFFIX)
     ]
+
+
+# active_doc_variant() is asked on every store read; its answer changes once
+# in a store's lifetime, so it is remembered for a short while per process.
+_ACTIVE_TTL_S = 60.0
+_active_cache: dict = {}
+
+
+def _load_variant_record() -> dict:
+    """The per-model switch record (``{model: {"doc_variant": ...}}``), or {}."""
+    try:
+        if not data_io.exists(storage_location=STORE_LOCATION, filename=VARIANT_RECORD_FILE):
+            return {}
+        record = data_io.load_json(storage_location=STORE_LOCATION, filename=VARIANT_RECORD_FILE)
+    except Exception:
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def _resolve_active_variant(model: str) -> str:
+    """Uncached :func:`active_doc_variant` (without the config pin)."""
+    entry = _load_variant_record().get(model)
+    recorded = entry.get("doc_variant") if isinstance(entry, dict) else None
+    if recorded in DOC_VARIANTS:
+        return recorded
+    build = build_doc_variant()
+    if build != LEGACY_DOC_VARIANT and _list_shards(LEGACY_DOC_VARIANT):
+        return LEGACY_DOC_VARIANT
+    return build
+
+
+def active_doc_variant(model: str | None = None) -> str:
+    """The document variant readers get for ``model``.
+
+    Resolution, first match wins:
+
+    1. ``[embedding] read_doc_variant`` in the config, when set (a pin; it
+       also stops the automatic switch).
+    2. The variant recorded for the model by the last switch
+       (:func:`switch_doc_variant`; :func:`embed_pending` switches on its own
+       once the build variant covers the corpus).
+    3. No switch recorded: the original text ("v1") when the store holds
+       shards of it, so an install that upgrades keeps its map and sessions
+       on the vectors it has until the new ones are complete; otherwise the
+       build variant (a new install starts on it directly).
+
+    The answer is remembered per process for :data:`_ACTIVE_TTL_S` seconds.
+
+    Args:
+        model: Embedding model id; None = the active backend's.
+
+    Returns:
+        A variant name from :data:`DOC_VARIANTS`.
+    """
+    pinned = _embedding_cf().get("read_doc_variant")
+    if pinned:
+        return _check_variant(str(pinned))
+    if model is None:
+        model = active_embedding_backend().model_id()
+    hit = _active_cache.get(model)
+    now = time.monotonic()
+    if hit is not None and hit[0] > now:
+        return hit[1]
+    variant = _resolve_active_variant(model)
+    _active_cache[model] = (now + _ACTIVE_TTL_S, variant)
+    return variant
+
+
+def switch_doc_variant(doc_variant: str, model: str | None = None, vectors: int | None = None):
+    """Make ``doc_variant`` the variant readers get for ``model`` from now on.
+
+    Writes the switch record; nothing is deleted, so switching back is the
+    same call with the other name. The map and the sessions data are built
+    files and keep showing the previous variant until they are refreshed.
+    Other running processes follow within :data:`_ACTIVE_TTL_S` seconds.
+
+    Args:
+        doc_variant: The variant to read from.
+        model: Embedding model id; None = the active backend's.
+        vectors: Number of videos the variant covers (kept for the record).
+    """
+    _check_variant(doc_variant)
+    if model is None:
+        model = active_embedding_backend().model_id()
+    entry = {"doc_variant": doc_variant, "switched_at": pd.Timestamp.now(tz="UTC").isoformat()}
+    if vectors is not None:
+        entry["vectors"] = int(vectors)
+
+    def _mutate(record):
+        record = record if isinstance(record, dict) else {}
+        record[model] = entry
+        return record
+
+    data_io.update_json(
+        storage_location=STORE_LOCATION, filename=VARIANT_RECORD_FILE, mutate=_mutate, default=None
+    )
+    _active_cache.pop(model, None)
 
 
 def _model_mask(df: pd.DataFrame, model: str) -> pd.Series:
@@ -347,32 +655,181 @@ def _model_mask(df: pd.DataFrame, model: str) -> pd.Series:
     return df["model"].astype("string") == model
 
 
-def embedded_item_ids(model: str | None = None) -> set[str]:
-    """Return the item_ids already embedded **by the given model**.
+def _scope_mask(df: pd.DataFrame, model: str, doc_variant: str) -> pd.Series:
+    """Boolean mask of the shard rows of one model AND one document variant.
+
+    Rows without a ``doc_variant`` stamp (every vector stored before variants
+    existed) count as :data:`LEGACY_DOC_VARIANT`.
+
+    Args:
+        df: A shard frame (or its column subset) to filter.
+        model: The embedding model id to match.
+        doc_variant: The document variant to match.
+
+    Returns:
+        A boolean Series aligned to ``df``.
+    """
+    mask = _model_mask(df, model)
+    if "doc_variant" in df.columns:
+        stamped = df["doc_variant"].astype("string").fillna(LEGACY_DOC_VARIANT)
+        return mask & (stamped == doc_variant).astype(bool)
+    if doc_variant != LEGACY_DOC_VARIANT:
+        return mask & False
+    return mask
+
+
+def _created_ns(df: pd.DataFrame) -> np.ndarray:
+    """``created_at`` as int64 nanoseconds; missing (or no column) sorts first."""
+    if "created_at" not in df.columns:
+        return np.full(len(df), np.iinfo(np.int64).min, dtype=np.int64)
+    col = df["created_at"]
+    arr = getattr(getattr(col, "array", None), "_pa_array", None)
+    if arr is not None and pa.types.is_timestamp(arr.type):
+        # Arrow-backed (every real shard): cast in Arrow, no per-row boxing.
+        ns = arr.cast(pa.timestamp("ns", tz=arr.type.tz)).cast(pa.int64())
+        return ns.fill_null(np.iinfo(np.int64).min).to_numpy(zero_copy_only=False).astype(np.int64)
+    return pd.DatetimeIndex(pd.to_datetime(col, utc=True)).asi8
+
+
+def latest_row_mask(item_ids, created_ns) -> np.ndarray:
+    """Mark the one stored row per item_id that readers take.
+
+    The newest ``created_at`` wins, so a video embedded again (its annotation
+    changed version) is read from the later vector; among equal or missing
+    timestamps the last row in the given order wins.
+
+    Args:
+        item_ids: Item ids, one per stored row.
+        created_ns: Each row's ``created_at`` as int64 nanoseconds.
+
+    Returns:
+        A boolean array aligned to the input, True for the winning rows.
+    """
+    n = len(item_ids)
+    keep = np.zeros(n, dtype=bool)
+    if n == 0:
+        return keep
+    order = np.lexsort((np.arange(n), np.asarray(created_ns, dtype=np.int64)))
+    ids_sorted = np.asarray(item_ids, dtype=object)[order]
+    keep[order[~pd.Index(ids_sorted).duplicated(keep="last")]] = True
+    return keep
+
+
+_SCAN_COLUMNS = ["item_id", "model", "dim", "doc_variant", ANNOTATION_VERSION_COL, "created_at"]
+
+
+def _scan_scope(model: str, doc_variant: str) -> pd.DataFrame:
+    """Every stored row of one scope, without the vectors, in shard listing order.
+
+    Args:
+        model: Embedding model id.
+        doc_variant: Document variant.
+
+    Returns:
+        A frame with ``item_id``, ``annotation_version`` (NA when the row
+        predates the stamp), ``created_ns``, ``dim`` (NA when unstamped),
+        ``shard`` and ``latest`` (see :func:`latest_row_mask`). All
+        occurrences are kept; filter on ``latest`` for one row per video.
+    """
+    frames = []
+    for shard in _list_shards(doc_variant):
+        df = data_io.load_parquet_selective(
+            storage_location=STORE_LOCATION, filename=shard, columns=_SCAN_COLUMNS
+        )
+        if df is None or len(df) == 0:
+            continue
+        df = df[_scope_mask(df, model, doc_variant)]
+        if len(df) == 0:
+            continue
+        frames.append(
+            pd.DataFrame(
+                {
+                    "item_id": df["item_id"].astype(str).to_numpy(dtype=object),
+                    ANNOTATION_VERSION_COL: (
+                        df[ANNOTATION_VERSION_COL].astype("string").to_numpy(dtype=object)
+                        if ANNOTATION_VERSION_COL in df.columns
+                        else np.full(len(df), pd.NA, dtype=object)
+                    ),
+                    "created_ns": _created_ns(df),
+                    "dim": (
+                        df["dim"].to_numpy(dtype="int64", na_value=-1)
+                        if "dim" in df.columns
+                        else np.full(len(df), -1, dtype=np.int64)
+                    ),
+                    "shard": shard,
+                }
+            )
+        )
+    if not frames:
+        return pd.DataFrame(
+            {
+                "item_id": pd.Series(dtype=object),
+                ANNOTATION_VERSION_COL: pd.Series(dtype=object),
+                "created_ns": pd.Series(dtype=np.int64),
+                "dim": pd.Series(dtype=np.int64),
+                "shard": pd.Series(dtype=object),
+                "latest": pd.Series(dtype=bool),
+            }
+        )
+    out = pd.concat(frames, ignore_index=True)
+    out["latest"] = latest_row_mask(out["item_id"].to_numpy(), out["created_ns"].to_numpy())
+    return out
+
+
+def _resolve_scope(model: str | None, doc_variant: str | None) -> tuple[str, str]:
+    """Fill in the active backend's model and the active variant for None."""
+    if model is None:
+        model = active_embedding_backend().model_id()
+    if doc_variant is None:
+        doc_variant = active_doc_variant(model)
+    return model, _check_variant(doc_variant)
+
+
+def embedding_provenance(model: str | None = None, doc_variant: str | None = None) -> pd.DataFrame:
+    """Where each stored vector of a scope came from, one row per video.
+
+    Args:
+        model: Embedding model id; None = the active backend's.
+        doc_variant: Document variant; None = the active one (what readers
+            get).
+
+    Returns:
+        A frame with ``item_id``, ``annotation_version``, ``doc_variant`` and
+        ``created_at`` (UTC) for the vector readers take for each video.
+        ``annotation_version`` is the version of the annotation the text was
+        built from: NA when the vector was stored before versions were
+        recorded, an empty string when the annotation itself carried none.
+    """
+    model, doc_variant = _resolve_scope(model, doc_variant)
+    scan = _scan_scope(model, doc_variant)
+    scan = scan[scan["latest"]]
+    return pd.DataFrame(
+        {
+            "item_id": pd.array(scan["item_id"], dtype="string[pyarrow]"),
+            ANNOTATION_VERSION_COL: pd.array(scan[ANNOTATION_VERSION_COL], dtype="string[pyarrow]"),
+            "doc_variant": pd.array([doc_variant] * len(scan), dtype="string[pyarrow]"),
+            "created_at": pd.to_datetime(scan["created_ns"].to_numpy(), utc=True).where(
+                scan["created_ns"].to_numpy() != np.iinfo(np.int64).min
+            ),
+        }
+    )
+
+
+def embedded_item_ids(model: str | None = None, doc_variant: str | None = None) -> set[str]:
+    """Return the item_ids that have a stored vector in one scope.
 
     Args:
         model: Embedding model id to scope to; None = the active backend's.
             Scoping means a backend switch sees an empty store and re-embeds
             the corpus under the new model (old shards are kept).
+        doc_variant: Document variant to scope to; None = the active one.
 
     Returns:
-        The set of item_ids with a stored vector from ``model``.
+        The set of item_ids with a stored vector from ``model`` built from
+        ``doc_variant``'s text.
     """
-    if model is None:
-        model = active_embedding_backend().model_id()
-    ids: set[str] = set()
-    for shard in _list_shards():
-        df = data_io.load_parquet_selective(
-            storage_location=STORE_LOCATION,
-            filename=shard,
-            columns=["item_id", "model"],
-        )
-        if df is None or len(df) == 0:
-            continue
-        df = df[_model_mask(df, model)]
-        if len(df) > 0:
-            ids.update(df["item_id"].astype("string").tolist())
-    return ids
+    model, doc_variant = _resolve_scope(model, doc_variant)
+    return set(_scan_scope(model, doc_variant)["item_id"].tolist())
 
 
 def annotated_ok_item_ids() -> list[str]:
@@ -381,21 +838,85 @@ def annotated_ok_item_ids() -> list[str]:
     An install where annotation has never run has no annotations parquet yet —
     that is an empty backlog, not an error.
     """
+    return annotated_ok_versions().index.tolist()
+
+
+def annotated_ok_versions() -> pd.Series:
+    """Each successfully-annotated video's current annotation version.
+
+    Read from the preferred view (:data:`ANNOTATIONS_FILE`), which holds the
+    one annotation per video that the rest of the Hub uses.
+
+    Returns:
+        A string Series indexed by item_id, in file order; the value is the
+        row's ``annotation_version``, or an empty string when the row (or the
+        whole file) carries none. Empty when annotation has never run.
+    """
+    empty = pd.Series([], index=pd.Index([], dtype=object), dtype=object)
     if not data_io.exists(storage_location=STORE_LOCATION, filename=ANNOTATIONS_FILE):
-        return []
+        return empty
     df = data_io.load_parquet_selective(
         storage_location=STORE_LOCATION,
         filename=ANNOTATIONS_FILE,
-        columns=["item_id", "annotated_ok"],
+        columns=["item_id", "annotated_ok", ANNOTATION_VERSION_COL],
     )
     if df is None or "item_id" not in df.columns or "annotated_ok" not in df.columns:
-        return []
-    ok = df[df["annotated_ok"] == True]
-    ids = ok["item_id"].astype("string")
-    return ids.tolist()
+        return empty
+    ok = df[df["annotated_ok"] == True]  # noqa: E712
+    return _versions_by_item(ok)
 
 
-def _write_shard(item_ids: list[str], matrix: np.ndarray, model: str, dim: int) -> str:
+def _versions_by_item(df: pd.DataFrame) -> pd.Series:
+    """``annotation_version`` ("" when absent) indexed by item_id, one row per id."""
+    ids = df["item_id"].astype(str).to_numpy(dtype=object)
+    if ANNOTATION_VERSION_COL in df.columns:
+        versions = df[ANNOTATION_VERSION_COL].astype("string").fillna("").to_numpy(dtype=object)
+    else:
+        versions = np.full(len(df), "", dtype=object)
+    out = pd.Series(versions, index=pd.Index(ids, dtype=object), dtype=object)
+    return out[~out.index.duplicated(keep="last")]
+
+
+def _needs_embedding(versions: pd.Series, scan: pd.DataFrame) -> np.ndarray:
+    """Which annotated videos lack an up-to-date vector.
+
+    A video needs embedding when it has no stored vector in the scope, or when
+    its newest stored vector records an annotation version that differs from
+    the video's current one. A vector stored before versions were recorded
+    (NA) is taken as up to date.
+
+    Args:
+        versions: :func:`annotated_ok_versions` (or a subset of it).
+        scan: :func:`_scan_scope` of the scope.
+
+    Returns:
+        A boolean array aligned to ``versions``.
+    """
+    latest = scan[scan["latest"]]
+    stored = pd.Series(
+        latest[ANNOTATION_VERSION_COL].to_numpy(dtype=object),
+        index=pd.Index(latest["item_id"].to_numpy(dtype=object), dtype=object),
+        dtype=object,
+    )
+    have = versions.index.isin(stored.index)
+    stored_for = stored.reindex(versions.index)
+    recorded = stored_for.notna().to_numpy()
+    # NA is replaced before comparing (comparing NA itself has no truth value);
+    # the unrecorded rows are masked out by ``recorded`` anyway.
+    differs = stored_for.where(recorded, "").to_numpy(dtype=object) != versions.to_numpy(
+        dtype=object
+    )
+    return ~have | (have & recorded & differs)
+
+
+def _write_shard(
+    item_ids: list[str],
+    matrix: np.ndarray,
+    model: str,
+    dim: int,
+    doc_variant: str = LEGACY_DOC_VARIANT,
+    annotation_versions: list | None = None,
+) -> str:
     """Persist one batch of embeddings as a new shard; return its filename.
 
     The frame is built with explicit Arrow dtypes so :func:`data_io.save_parquet`
@@ -407,42 +928,108 @@ def _write_shard(item_ids: list[str], matrix: np.ndarray, model: str, dim: int) 
         matrix: The ``(n, dim)`` embedding matrix.
         model: Embedding model id stamped per-row (scopes the store).
         dim: Vector dimensionality stamped per-row.
+        doc_variant: Document variant stamped per-row (scopes the store, and
+            picks the shard's file-name prefix).
+        annotation_versions: Per row, the version of the annotation the text
+            was built from ("" when the annotation carries none); None stamps
+            NA (unknown).
 
     Returns:
         The new shard's filename.
     """
     created = pd.Timestamp.now(tz="UTC")
+    n = len(item_ids)
+    if annotation_versions is None:
+        annotation_versions = [None] * n
     df = pd.DataFrame(
         {
             "item_id": pd.array(item_ids, dtype="string[pyarrow]"),
             "embedding": pd.array(_encode_matrix(matrix), dtype=pd.ArrowDtype(pa.large_binary())),
-            "model": pd.array([model] * len(item_ids), dtype="string[pyarrow]"),
-            "dim": pd.array([dim] * len(item_ids), dtype="int32[pyarrow]"),
+            "model": pd.array([model] * n, dtype="string[pyarrow]"),
+            "dim": pd.array([dim] * n, dtype="int32[pyarrow]"),
             "created_at": pd.array(
-                [created] * len(item_ids), dtype=pd.ArrowDtype(pa.timestamp("ns", tz="UTC"))
+                [created] * n, dtype=pd.ArrowDtype(pa.timestamp("ns", tz="UTC"))
             ),
+            "doc_variant": pd.array([doc_variant] * n, dtype="string[pyarrow]"),
+            ANNOTATION_VERSION_COL: pd.array(list(annotation_versions), dtype="string[pyarrow]"),
         }
     )
-    shard = f"{SHARD_PREFIX}{uuid.uuid4().hex}{SHARD_SUFFIX}"
+    shard = f"{shard_prefix(doc_variant)}{uuid.uuid4().hex}{SHARD_SUFFIX}"
     data_io.save_parquet(df=df, storage_location=STORE_LOCATION, filename=shard)
     return shard
 
 
-def embed_pending(batch_size: int = 20000, reporter=None) -> dict:
-    """Embed up to ``batch_size`` not-yet-embedded annotated videos.
+def _maybe_switch(model: str, doc_variant: str, versions: pd.Series, pending: int, log) -> bool:
+    """Switch readers to ``doc_variant`` once it covers the corpus.
 
-    Computes the backlog (annotated_ok minus already-embedded-by-the-active-
-    model), embeds the head slice with the active backend, and writes a new
-    shard. Items whose batch failed (all-zero vectors) are skipped so they
-    retry on a later run.
+    Called when a run has worked through the whole backlog. Readers move when
+    the build variant leaves no more annotated videos without an up-to-date
+    vector than the variant they read now, so the map and the sessions data
+    are never rebuilt from a half-filled store, and a handful of videos that
+    cannot be embedded does not hold the switch back for ever.
+
+    Args:
+        model: Embedding model id.
+        doc_variant: The build variant.
+        versions: :func:`annotated_ok_versions`.
+        pending: Annotated videos still without an up-to-date vector in
+            ``doc_variant``.
+        log: Callable taking one message.
+
+    Returns:
+        True when this call switched readers over.
+    """
+    if _embedding_cf().get("read_doc_variant"):
+        return False
+    entry = _load_variant_record().get(model)
+    recorded = entry.get("doc_variant") if isinstance(entry, dict) else None
+    if recorded == doc_variant:
+        return False
+    current = _resolve_active_variant(model)
+    covered = len(versions) - pending
+    if covered <= 0:
+        return False
+    if current != doc_variant:
+        current_scan = _scan_scope(model, current)
+        current_pending = int((~versions.index.isin(current_scan["item_id"])).sum())
+        if pending > current_pending:
+            log(
+                f"Not switching readers from text '{current}' to '{doc_variant}' yet: "
+                f"{pending:,} annotated videos still lack a vector under '{doc_variant}' "
+                f"({current_pending:,} lack one under '{current}')."
+            )
+            return False
+    switch_doc_variant(doc_variant, model=model, vectors=covered)
+    if current != doc_variant:
+        log(
+            f"Text '{doc_variant}' now covers {covered:,} annotated videos: readers switched "
+            f"from '{current}' to '{doc_variant}'. Refresh the map and the sessions data."
+        )
+    return current != doc_variant
+
+
+def embed_pending(batch_size: int = 20000, reporter=None) -> dict:
+    """Embed up to ``batch_size`` annotated videos that lack an up-to-date vector.
+
+    The backlog is every successfully-annotated video with no vector from the
+    active model under the build variant (:func:`build_doc_variant`), plus
+    every video whose stored vector was built from another annotation version
+    than the video's current one. The head slice is embedded with the active
+    backend and written as a new shard. Items whose batch failed (all-zero
+    vectors) are skipped so they retry on a later run. When the backlog is
+    worked through and readers are still on another variant, they are
+    switched over (see :func:`_maybe_switch`).
 
     Args:
         batch_size: Maximum number of videos to embed in this call.
         reporter: Optional status reporter.
 
     Returns:
-        Dict with ``embedded`` (count written), ``remaining`` (backlog left
-        after this call), ``total`` (annotated_ok population), and ``shard``.
+        Dict with ``embedded`` (count written), ``reembedded`` (how many of
+        those replace a vector from an older annotation version),
+        ``remaining`` (backlog left after this call), ``total`` (annotated_ok
+        population), ``shard``, ``doc_variant`` and ``switched`` (readers
+        moved to the build variant in this call).
     """
 
     def _log(msg: str) -> None:
@@ -454,16 +1041,31 @@ def embed_pending(batch_size: int = 20000, reporter=None) -> dict:
     backend = active_embedding_backend()
     model = backend.model_id()
     dim = backend.dim()
+    doc_variant = build_doc_variant()
+    _, anno_cols, scrape_cols = DOC_VARIANTS[doc_variant]
 
-    all_ids = annotated_ok_item_ids()
-    have = embedded_item_ids(model=model)
-    todo = [i for i in all_ids if i not in have]
+    versions = annotated_ok_versions()
+    scan = _scan_scope(model, doc_variant)
+    needs = _needs_embedding(versions, scan)
+    todo = versions.index[needs].tolist()
+    n_have = int(scan["latest"].sum())
     _log(
-        f"Annotated={len(all_ids):,}  embedded={len(have):,}  pending={len(todo):,}  (model={model})"
+        f"Annotated={len(versions):,}  embedded={n_have:,}  pending={len(todo):,}  "
+        f"(model={model}, text={doc_variant})"
     )
+    result = {
+        "embedded": 0,
+        "reembedded": 0,
+        "remaining": 0,
+        "total": len(versions),
+        "shard": None,
+        "doc_variant": doc_variant,
+        "switched": False,
+    }
 
     if not todo:
-        return {"embedded": 0, "remaining": 0, "total": len(all_ids), "shard": None}
+        result["switched"] = _maybe_switch(model, doc_variant, versions, 0, _log)
+        return result
 
     slice_ids = todo[:batch_size]
     slice_set = set(slice_ids)
@@ -473,22 +1075,26 @@ def embed_pending(batch_size: int = 20000, reporter=None) -> dict:
     anno = data_io.load_parquet_selective(
         storage_location=STORE_LOCATION,
         filename=ANNOTATIONS_FILE,
-        columns=ANNO_DOC_COLS,
+        columns=list(dict.fromkeys([*anno_cols, ANNOTATION_VERSION_COL])),
     )
     anno["item_id"] = anno["item_id"].astype("string")
-    anno = anno[anno["item_id"].isin(slice_set)]
+    anno = anno[anno["item_id"].isin(slice_set) & (anno["annotated_ok"] == True)]  # noqa: E712
+    anno = anno.drop_duplicates("item_id", keep="last")
 
     scrape = data_io.load_parquet_selective(
         storage_location=STORE_LOCATION,
         filename=SCRAPES_FILE,
-        columns=SCRAPE_DOC_COLS,
+        columns=scrape_cols,
     )
     scrape["item_id"] = scrape["item_id"].astype("string")
     scrape = scrape.drop_duplicates("item_id")
     merged = anno.merge(scrape, on="item_id", how="left")
+    # The version stamped on each vector is the one of the row its text is
+    # built from here, not the one read when the backlog was computed.
+    merged_versions = _versions_by_item(merged)
 
     _log(f"Building documents for {len(merged):,} videos...")
-    docs = build_documents(merged)
+    docs = build_documents(merged, variant=doc_variant)
 
     _log(f"Embedding {len(docs):,} documents with {model}@{dim}...")
     matrix = backend.embed_texts(docs.tolist(), reporter=reporter)
@@ -501,15 +1107,15 @@ def embed_pending(batch_size: int = 20000, reporter=None) -> dict:
     if failed:
         _log(f"WARNING: {failed} videos failed embedding; will retry on next run.")
 
-    # Re-read the embedded set just before writing: a concurrent run (e.g. a
-    # Cloud Tasks redelivery of a still-running batch) may have landed the
-    # same slice while this one was embedding. Dropping the overlap narrows
-    # the duplicate-shard window to the seconds between this check and the
-    # write; readers additionally dedupe as a backstop.
+    # Re-read the store just before writing: a concurrent run (e.g. a Cloud
+    # Tasks redelivery of a still-running batch) may have landed the same
+    # slice while this one was embedding. Dropping what no longer needs a
+    # vector narrows the duplicate-shard window to the seconds between this
+    # check and the write; readers additionally dedupe as a backstop.
     if len(kept_ids) > 0:
-        have_now = embedded_item_ids(model=model)
-        fresh = [i not in have_now for i in kept_ids]
-        n_overlap = len(kept_ids) - sum(fresh)
+        kept_versions = merged_versions.reindex(kept_ids)
+        fresh = _needs_embedding(kept_versions, _scan_scope(model, doc_variant))
+        n_overlap = len(kept_ids) - int(fresh.sum())
         if n_overlap:
             _log(
                 f"WARNING: {n_overlap:,} of this batch's items were embedded "
@@ -517,104 +1123,103 @@ def embed_pending(batch_size: int = 20000, reporter=None) -> dict:
                 f"from the shard."
             )
             kept_ids = [i for i, f in zip(kept_ids, fresh) if f]
-            kept_matrix = kept_matrix[np.asarray(fresh, dtype=bool)]
+            kept_matrix = kept_matrix[fresh]
 
     shard = None
     if len(kept_ids) > 0:
-        shard = _write_shard(kept_ids, kept_matrix, model=model, dim=dim)
+        shard = _write_shard(
+            kept_ids,
+            kept_matrix,
+            model=model,
+            dim=dim,
+            doc_variant=doc_variant,
+            annotation_versions=merged_versions.reindex(kept_ids).tolist(),
+        )
         _log(f"Wrote shard {shard} with {len(kept_ids):,} embeddings.")
 
+    had_vector = set(scan["item_id"].tolist())
     remaining = len(todo) - len(slice_ids)
-    return {
-        "embedded": len(kept_ids),
-        "remaining": remaining,
-        "total": len(all_ids),
-        "shard": shard,
-    }
+    result.update(
+        {
+            "embedded": len(kept_ids),
+            "reembedded": sum(1 for i in kept_ids if i in had_vector),
+            "remaining": remaining,
+            "shard": shard,
+        }
+    )
+    if remaining == 0:
+        result["switched"] = _maybe_switch(
+            model, doc_variant, versions, len(todo) - len(kept_ids), _log
+        )
+    return result
 
 
-def load_embeddings(reporter=None, model: str | None = None) -> tuple[list[str], np.ndarray]:
-    """Load the embedding store for one model as ``(item_ids, matrix)``.
+def load_embeddings(
+    reporter=None, model: str | None = None, doc_variant: str | None = None
+) -> tuple[list[str], np.ndarray]:
+    """Load the embedding store for one scope as ``(item_ids, matrix)``.
 
-    Only shards (and rows) whose ``model`` stamp matches are loaded — mixing
-    vectors from different embedding models in one matrix would be
-    geometrically meaningless. Each shard decodes at its own stored ``dim``.
+    Only shards (and rows) whose ``model`` and ``doc_variant`` stamps match
+    are loaded — mixing vectors from different embedding models or different
+    texts in one matrix would be geometrically meaningless. Each shard decodes
+    at its own stored ``dim``.
 
     Args:
         reporter: Optional status reporter.
         model: Embedding model id to load; None = the active backend's.
+        doc_variant: Document variant to load; None = the active one.
 
-    Duplicate item_ids across shards (e.g. two concurrent embed runs writing
-    the same backlog slice) are collapsed to the **last** occurrence in
-    shard-listing order — the same winner the dense sidecar's index picks
-    (``ensure_dense_store`` drops duplicates with ``keep="last"``), so both
-    read paths return the same vector for a duplicated item.
+    A video with several stored rows (embedded again after its annotation
+    changed version, or two concurrent embed runs writing the same backlog
+    slice) is read from its newest row (:func:`latest_row_mask`) — the same
+    winner the dense sidecar's index picks, so both read paths return the
+    same vector.
 
     Returns:
         A tuple of the item_id list and an ``(n, dim)`` float32 matrix.
         Returns ``([], empty array)`` when the store holds nothing for the
-        model.
+        scope.
     """
     backend = active_embedding_backend()
-    if model is None:
-        model = backend.model_id()
+    model, doc_variant = _resolve_scope(model, doc_variant)
     empty_dim = backend.dim() if model == backend.model_id() else 0
-
-    shards = _list_shards()
-    if not shards:
-        return [], np.empty((0, empty_dim), dtype=np.float32)
 
     # Pass 1 — sizes and ids only (a few MB even at millions of rows), so the
     # result matrix can be preallocated once. The historical accumulate-then-
     # vstack held every per-shard matrix AND the concatenated result at the
     # return (exactly 2x), on top of a ~3.6x per-shard decode transient.
-    ids: list[str] = []
-    plan: list[tuple[str, int]] = []
-    dim: int | None = None
-    for shard in shards:
-        df = data_io.load_parquet_selective(
-            storage_location=STORE_LOCATION,
-            filename=shard,
-            columns=["item_id", "model", "dim"],
-        )
-        if df is None or len(df) == 0:
-            continue
-        df = df[_model_mask(df, model)]
-        if len(df) == 0:
-            continue
-        ids.extend(df["item_id"].astype("string").tolist())
-        plan.append((shard, len(df)))
-        if dim is None and "dim" in df.columns:
-            dim = int(df["dim"].iloc[0])
-
-    if not plan:
+    scan = _scan_scope(model, doc_variant)
+    if len(scan) == 0:
         return [], np.empty((0, empty_dim), dtype=np.float32)
-    if dim is None:
+    plan = [(str(shard), len(group)) for shard, group in scan.groupby("shard", sort=False)]
+    stamped = scan.loc[scan["dim"] > 0, "dim"]
+    if len(stamped):
+        dim = int(stamped.iloc[0])
+    else:
         # Hypothetical pre-`dim`-column shard: derive the width from one row.
         probe = data_io.load_parquet_selective(
             storage_location=STORE_LOCATION,
             filename=plan[0][0],
-            columns=["embedding", "model"],
+            columns=["embedding", "model", "doc_variant"],
         )
-        probe = probe[_model_mask(probe, model)]
+        probe = probe[_scope_mask(probe, model, doc_variant)]
         dim = len(probe["embedding"].iloc[0]) // 2
         del probe
 
-    # Duplicate ids collapse to their last occurrence (see docstring). The
-    # mask is computed up front so the result matrix is allocated at its
+    # The mask is computed up front so the result matrix is allocated at its
     # final, deduplicated size.
-    keep = ~pd.Index(ids).duplicated(keep="last")
-    n_dupes = int(len(ids) - keep.sum())
+    keep = scan["latest"].to_numpy()
+    n_dupes = int(len(keep) - keep.sum())
     if n_dupes:
-        logger.warning(
-            f"Embedding store holds {n_dupes:,} duplicate item_id rows for "
-            f"model {model}; keeping the last occurrence of each."
+        logger.info(
+            f"Embedding store holds {n_dupes:,} superseded rows for model {model} "
+            f"(text {doc_variant}); reading the newest row of each video."
         )
 
     # Pass 2 — decode each shard's vectors straight into the preallocated
     # matrix (zero-copy Arrow view on the uniform-offset fast path). A shard
-    # containing dropped duplicates decodes via a shard-sized temp instead.
-    kept_ids = [iid for iid, k in zip(ids, keep) if k]
+    # containing superseded rows decodes via a shard-sized temp instead.
+    kept_ids = scan["item_id"].to_numpy(dtype=object)[keep].tolist()
     out = np.empty((len(kept_ids), dim), dtype=np.float32)
     row = 0
     wrote = 0
@@ -622,9 +1227,9 @@ def load_embeddings(reporter=None, model: str | None = None) -> tuple[list[str],
         df = data_io.load_parquet_selective(
             storage_location=STORE_LOCATION,
             filename=shard,
-            columns=["embedding", "model"],
+            columns=["embedding", "model", "doc_variant"],
         )
-        df = df[_model_mask(df, model)]
+        df = df[_scope_mask(df, model, doc_variant)]
         shard_keep = keep[row : row + n_rows]
         n_kept = int(shard_keep.sum())
         if n_kept == n_rows:

@@ -10,6 +10,22 @@ public version. Entries below describe the Hub as it stands at that release.
 
 ## [Unreleased]
 
+### Changed
+
+- **Videos are embedded from a new text.** The text each video's vector is
+  built from now has nine lines instead of seven: a Symbols/brands line and a
+  People line (main gender and main ethnicity, left out when unknown) follow
+  Objects, and the transcript is cut to 300 characters instead of 800, so
+  spoken word no longer outweighs what a video shows. It is the text of the
+  session-dynamics analyses, so the Hub's map and sessions rest on the same
+  vectors as those. **On upgrade, the next embeddings refresh embeds every
+  annotated video again** (with the default Gemini backend about USD 0.03
+  per thousand videos). Nothing is deleted and nothing goes blank: the map
+  and the sessions data keep using the existing vectors until the new ones
+  cover every annotated video, then the Hub switches by itself; refresh the
+  map and the sessions data after that. To stay on the original text, set
+  `doc_variant = "v1"` under `[embedding]` in the config.
+
 ### Added
 
 - **Corrections that bring annotation versions into one embedding space**
@@ -20,6 +36,13 @@ public version. Entries below describe the Hub as it stands at that release.
   fixed rule, checks that corrected vectors cannot be told from the
   reference's, and stores the result. Raw vectors are kept as they are. It
   is not yet used by any step of the Hub.
+
+- **Each embedding records where it came from.** A stored vector now carries
+  the text it was built from and the version of the annotation behind it
+  (`embedding_provenance()`, and the same alongside the dense store). When a
+  video's annotation is replaced by one from another annotation version, the
+  next embeddings refresh embeds the video again and readers take the newer
+  vector.
 
 - **A second machine's results wait until it is switched on.** While Admin →
   Backends → Second machine is off, the cleaning and consolidation steps

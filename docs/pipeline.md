@@ -1157,15 +1157,51 @@ embeddings and the map are fully cloud-free). Implementations:
 Design points:
 
 - Embedding backends deliberately have **no variant system** (unlike
-  annotation): the model is a plain config value, and the model-scoped shard
-  store already isolates outputs per model.
-- The **shard store is model-scoped**: every row of
-  `video_embeddings__*.parquet` stamps `model` / `dim`, and
-  `embedded_item_ids()` / `load_embeddings()` filter to one model —
-  switching backends re-embeds the corpus into new shards (old shards kept;
-  switching back is free). Readers dedupe on item id, last occurrence wins,
-  and `embeddings_refresh` runs single-flight (see
+  annotation): the model is a plain config value, and the shard store
+  already isolates outputs per model.
+- The **shard store is scoped by model and by text**: every row stamps
+  `model` / `dim`, and `embedded_item_ids()` / `load_embeddings()` filter to
+  one model and one text (`doc_variant`) — switching backends re-embeds the
+  corpus into new shards (old shards kept; switching back is free).
+  `embeddings_refresh` runs single-flight (see
   [decision 0009](decisions/0009-embeddings-single-flight-lease.md)).
+- **The text.** Each video is embedded from a labelled text built from its
+  annotation and a few scrape fields. The text in use is `"h"`
+  (`build_document_h`), nine lines: Story, Activity, Spoken (the transcript,
+  cut to 300 characters), On-screen text, Objects, Symbols/brands, People
+  (main gender and main ethnicity; a value that means "nothing" is left out,
+  and so is the line when both are), Sounds/music, Hashtags. The original
+  seven-line text is `"v1"` (`build_document`: no Symbols/brands or People
+  line, 800 characters of transcript). `[embedding] doc_variant` picks the
+  text new vectors are built from.
+- **Where each text's vectors live.** `"v1"` shards are
+  `video_embeddings__*.parquet`; any other text's are
+  `video_embeddings_<text>__*.parquet` (and its dense-store files carry
+  `__doc-<text>` after the model id), so vectors from different texts are
+  never mixed, a text's fingerprint only moves when its own shards do, and
+  code that predates texts never reads a newer text's vectors.
+- **Changing the text without a gap.** Readers follow the *active* text
+  (`active_doc_variant()`), the refresh builds the *build* text. On an
+  install that already holds `"v1"` vectors, readers stay on them while the
+  refresh fills the new text's shards (its dense store is kept current batch
+  by batch), and switch in one step when the new text leaves no more
+  annotated videos without a vector than the old one
+  (`recoded/embedding_doc_variant.json` records the switch;
+  `switch_doc_variant()` does it by hand, in either direction). The map and
+  the sessions data are built files: they show the old text until their next
+  refresh, which the changed fingerprint makes a full rebuild.
+  `[embedding] read_doc_variant` pins readers to one text.
+- **Where each vector came from.** Each row also stamps `doc_variant` and
+  `annotation_version`, the version of the annotation its text was built
+  from. `embedding_provenance()` returns item, annotation version and text
+  for the vectors readers get; the dense index holds the same
+  (`dense_provenance()`, or `load_index(..., with_provenance=True)`).
+  Vectors stored before this was recorded have no version.
+- **A changed annotation is embedded again.** When a video's preferred
+  annotation changes version (for example a hosted annotation arrives for a
+  video first annotated by a second machine), the next refresh embeds it
+  again. Readers take the newest vector of each video; the older row stays
+  in its shard, leaves the dense index, and is taken out of the corpus mean.
 - `build_niche_map` consumes only the active model's vectors, writes
   provenance to `recoded/video_map_meta.json` (`embedding_model` / `dim` /
   `naming_mode` / …), and **micro-niche naming degrades to deterministic
