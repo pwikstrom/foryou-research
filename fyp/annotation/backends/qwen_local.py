@@ -42,7 +42,7 @@ import subprocess
 import tempfile
 import threading
 
-from fyp.annotation.backends import qwen_copies
+from fyp.annotation.backends import media_ahead, qwen_copies
 from fyp.annotation.backends.base import AnnotationBackend, BackendAvailability
 from fyp.core.fyp_config import get_config
 from fyp.core.logging_setup import get_logger
@@ -464,12 +464,19 @@ def _fetch_media(item_id: str, platform: str | None):
     is downloaded directly via the bucket handle — the same access pattern
     as the viewer's streaming reader.
 
+    A video already fetched ahead (``media_ahead``) is taken from that folder
+    instead of being downloaded again.
+
     Returns:
         ``(path, cleanup)`` — ``cleanup`` removes the temp copy when the
         object was fetched from GCS (``None`` for genuinely local files);
         ``(None, None)`` when the media does not exist anywhere.
     """
     from fyp.core import media_paths
+
+    ahead, ahead_cleanup = media_ahead.take(item_id, platform)
+    if ahead is not None:
+        return ahead, ahead_cleanup
 
     resolved = media_paths.resolve_media(item_id, platform=platform)
     if resolved is None:

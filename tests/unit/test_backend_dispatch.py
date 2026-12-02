@@ -118,3 +118,49 @@ def test_dry_run_makes_no_backend_calls(stub_backend, monkeypatch):
     results, filename = gemini_calls.call_machine_threads(interesting_videos=["11"], dry_run=True)
     assert stub_backend.calls == []
     assert filename is None
+
+
+class _SlowStub(_StubLocalBackend):
+    """Each item takes ``seconds``; ``hang`` items take ``hang_seconds``."""
+
+    def __init__(self, seconds, hang=(), hang_seconds=0.0):
+        super().__init__()
+        self.seconds, self.hang, self.hang_seconds = seconds, set(hang), hang_seconds
+
+    def annotate_one(self, item_id, **kwargs):
+        import time
+
+        time.sleep(self.hang_seconds if item_id in self.hang else self.seconds)
+        return super().annotate_one(item_id, **kwargs)
+
+
+def _short_limits(monkeypatch, stub):
+    import fyp.annotation.backends as backends
+    import fyp.core.data_io as data_io
+
+    monkeypatch.setitem(backends._instances, "stub_local", stub)
+    monkeypatch.setattr(data_io, "save_json", lambda **k: None)
+    monkeypatch.setattr(
+        gemini_calls.annotation_versioning, "ensure_active_version_registered", lambda: None
+    )
+    # Per-item limit 0.6 s (0.4 x the 1.5 margin, no retry backoff).
+    monkeypatch.setattr(gemini_calls, "LOCAL_PER_CALL_SECONDS", 0.4)
+    monkeypatch.setattr(gemini_calls, "_gcf", lambda: {"max_retries": 0, "retry_base_delay": 0})
+
+
+def test_item_time_limit_runs_from_when_the_item_starts(stub_backend, monkeypatch):
+    """One worker, 0.3 s per item, 0.6 s per item: the fourth item starts 0.9 s after it
+    was submitted, and must not be cut off for having waited its turn."""
+    stub = _SlowStub(seconds=0.3)
+    _short_limits(monkeypatch, stub)
+    results, _ = gemini_calls.call_machine_threads(interesting_videos=["1", "2", "3", "4"])
+    assert [results[i]["finish_reason"] for i in range(4)] == ["STOP"] * 4
+
+
+def test_an_item_that_hangs_still_runs_out_of_time(stub_backend, monkeypatch):
+    stub = _SlowStub(seconds=0.05, hang={"2"}, hang_seconds=1.5)
+    _short_limits(monkeypatch, stub)
+    results, _ = gemini_calls.call_machine_threads(interesting_videos=["1", "2", "3"])
+    assert results[0]["finish_reason"] == "STOP"
+    assert results[1]["finish_reason"] == "DNF - worker timeout"
+    assert results[2]["finish_reason"] == "STOP"

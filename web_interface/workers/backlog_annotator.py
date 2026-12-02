@@ -24,6 +24,11 @@ The other commands inspect and steer the backlog from the same machine::
     ... backlog_annotator remove --file ids.txt
     ... backlog_annotator empty [--lane urgent]
     ... backlog_annotator pause | resume | retry-failed
+    ... backlog_annotator drift [--init ids.txt | --now]
+
+``run`` fetches each chunk's videos ahead of the model (``--no-media-ahead``
+turns that off) and, with ``--drift-dir``, runs the weekly drift check between
+chunks (``web_interface/services/backlog_drift.py``).
 
 Not a registered Hub worker (hence no ``run_`` prefix): it is started by hand
 or as a service on the second machine, never from the web UI or Cloud Tasks.
@@ -38,6 +43,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 # A chunk that brings back no result at all (its results could not be read
@@ -46,7 +52,12 @@ MAX_EMPTY_CHUNKS = 3
 # Seconds to wait before looking again when there is nothing to take: every id
 # in reach is spoken for, the backlog is paused, or it is empty.
 IDLE_WAIT_S = 120
-DEFAULT_CHUNK = 50
+# Videos per claim. Each chunk ends with the copies idle while its results are
+# written and the next chunk is claimed (about 30 s in the first pilot, more as
+# the backlog's lists grow), so larger chunks lose less time. A process that is
+# killed loses at most one chunk, which returns to the backlog.
+DEFAULT_CHUNK = 200
+DEFAULT_MEDIA_AHEAD_DIR = os.path.join(tempfile.gettempdir(), "fyp_media_ahead")
 
 
 def run(
@@ -57,6 +68,9 @@ def run(
     sleep=time.sleep,
     wait_when_empty: bool = False,
     log=None,
+    media_ahead_dir: str | None = None,
+    drift_dir: str | None = None,
+    drift_check=None,
 ) -> dict:
     """Work through the backlog until a limit is hit or a stop is asked.
 
@@ -70,23 +84,62 @@ def run(
         wait_when_empty: Keep waiting for new ids when the backlog is empty
             (a service); otherwise an empty backlog ends the run.
         log: ``(line) -> None`` for the run's own lines (default: print).
+        media_ahead_dir: Fetch each chunk's videos ahead of the model into this
+            folder (``None`` = each video is downloaded when it is needed).
+        drift_dir: The weekly drift check's folder (``None`` = no check).
+        drift_check: ``() -> summary``; runs the drift check (injected in tests).
 
     Returns:
         ``{"chunks", "ok", "fail", "dropped", "remaining", "reason"}``.
     """
     from fyp.annotation import annotation_versioning
-    from fyp.annotation.backends import active_backend_name
+    from fyp.annotation.backends import active_backend_name, media_ahead
     from web_interface.services import annotation_backlog as backlog
-
-    if annotate is None:
-        from fyp.annotation.machine_annotation import annotate_from_video_id_list
-
-        def annotate(ids):
-            return annotate_from_video_id_list(fine_list=ids, verbose=False, dry_run=False)
+    from web_interface.services import backlog_drift
 
     stop_requested = stop_requested or (lambda: False)
     say = log or functools.partial(print)
     backend = active_backend_name()
+
+    if media_ahead_dir:
+        # Set before the model copies start, so they inherit it; anything a
+        # killed run left behind is cleared first.
+        os.makedirs(media_ahead_dir, exist_ok=True)
+        for name in os.listdir(media_ahead_dir):
+            if name.endswith((".mp4", ".part")):
+                os.unlink(os.path.join(media_ahead_dir, name))
+        os.environ[media_ahead.MEDIA_AHEAD_ENV] = media_ahead_dir
+
+    if annotate is None:
+        from fyp.annotation.machine_annotation import annotate_from_video_id_list, platform_map_for
+
+        def annotate(ids):
+            platforms = platform_map_for(ids)
+            if not media_ahead_dir:
+                return annotate_from_video_id_list(
+                    fine_list=ids, verbose=False, dry_run=False, platform_by_id=platforms
+                )
+            with media_ahead.Prefetcher(ids, platforms, media_ahead_dir):
+                return annotate_from_video_id_list(
+                    fine_list=ids, verbose=False, dry_run=False, platform_by_id=platforms
+                )
+
+    if drift_check is None and drift_dir:
+
+        def drift_check():
+            from fyp.annotation.backends import get_backend
+            from fyp.annotation.machine_annotation import platform_map_for
+
+            annotator = get_backend(backend)
+            return backlog_drift.run(
+                drift_dir,
+                annotator.annotate_one,
+                platform_map_for(backlog_drift.drift_ids(drift_dir)),
+                workers=getattr(annotator, "max_workers", 1),
+            )
+
+    previous = backlog_drift.summaries(drift_dir) if drift_dir else []
+    drift = {"last": previous[-1] if previous else None}
     started = backlog._now()
     totals = {"chunks": 0, "ok": 0, "fail": 0, "dropped": 0}
     empty_in_a_row = 0
@@ -104,9 +157,25 @@ def run(
             chunk_size=chunk,
             seconds_per_video=round(elapsed / done, 2) if done else None,
             last_chunk_at=last_chunk_at,
+            drift=drift["last"],
             **totals,
             **extra,
         )
+
+    def _maybe_check_drift(remaining) -> None:
+        if not drift_check or not backlog_drift.due(drift_dir):
+            return
+        _status("running", remaining=remaining, note="weekly drift check")
+        say("Weekly drift check: annotating its videos again (nothing is written to storage).")
+        try:
+            drift["last"] = drift_check()
+        except Exception as exc:
+            say(f"Drift check failed (the backlog carries on): {exc!r}")
+            return
+        line = backlog_drift.describe(drift["last"])
+        say(f"Drift check: {line}")
+        if drift["last"].get("drifted") or drift["last"].get("failed"):
+            notify(f"Drift check: {line}")
 
     remaining = len(backlog.load_backlog()["items"])
     _status("running", remaining=remaining)
@@ -119,6 +188,7 @@ def run(
         if max_chunks is not None and totals["chunks"] >= max_chunks:
             reason = f"reached the {max_chunks}-chunk limit"
             break
+        _maybe_check_drift(remaining)
         claimed = backlog.claim(chunk)
         if claimed is None:
             state = backlog.load_backlog()
@@ -230,6 +300,10 @@ def status_text() -> str:
     lines.append(f"         last heard {str(worker.get('heartbeat_at'))[:19]} UTC")
     if worker.get("note"):
         lines.append(f"         note: {worker['note']}")
+    if worker.get("drift"):
+        from web_interface.services import backlog_drift
+
+        lines.append(f"Drift:   {backlog_drift.describe(worker['drift'])}")
     return "\n".join(lines)
 
 
@@ -244,6 +318,7 @@ def main(argv=None) -> int:
     from fyp.annotation import gemini_calls
     from fyp.annotation.backends import MACHINE_BACKEND_ENV, machine_backend_override
     from web_interface.services import annotation_backlog as backlog
+    from web_interface.services import backlog_drift
 
     parser = argparse.ArgumentParser(description="The annotation backlog on a second machine")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -255,6 +330,19 @@ def main(argv=None) -> int:
     )
     p_run.add_argument(
         "--log-dir", default=None, help="Also write the run's lines to a dated file here"
+    )
+    p_run.add_argument(
+        "--media-ahead-dir",
+        default=DEFAULT_MEDIA_AHEAD_DIR,
+        help="Folder each chunk's videos are fetched ahead into",
+    )
+    p_run.add_argument(
+        "--no-media-ahead", action="store_true", help="Download each video only when it is needed"
+    )
+    p_run.add_argument(
+        "--drift-dir",
+        default=backlog_drift.default_dir(),
+        help=f"Run the weekly drift check with this folder (or set {backlog_drift.DRIFT_DIR_ENV})",
     )
     sub.add_parser("status", help="Show the backlog and the worker's last report")
     p_add = sub.add_parser("add", help="Put videos in the backlog")
@@ -273,6 +361,19 @@ def main(argv=None) -> int:
     sub.add_parser("resume", help="Workers carry on")
     retry = sub.add_parser("retry-failed", help="List the failed videos again")
     retry.add_argument("--file", help="Only the failed videos in this file, one video id per line")
+    p_drift = sub.add_parser(
+        "drift", help="The weekly drift check: set it up, ask for a run, show runs"
+    )
+    p_drift.add_argument(
+        "--dir",
+        default=backlog_drift.default_dir(),
+        help=f"The check's folder (or set {backlog_drift.DRIFT_DIR_ENV})",
+    )
+    action = p_drift.add_mutually_exclusive_group()
+    action.add_argument(
+        "--init", metavar="IDS_FILE", help="Use these videos; the next run is the baseline"
+    )
+    action.add_argument("--now", action="store_true", help="Run at the next chunk boundary")
     args = parser.parse_args(argv)
 
     if args.command == "status":
@@ -301,6 +402,28 @@ def main(argv=None) -> int:
     elif args.command in ("pause", "resume"):
         backlog.set_paused(args.command == "pause")
         print("Paused." if args.command == "pause" else "Resumed.")
+    elif args.command == "drift":
+        if not args.dir:
+            print(f"Give the check's folder with --dir or {backlog_drift.DRIFT_DIR_ENV}.")
+            return 2
+        if args.init:
+            n = backlog_drift.init(args.dir, _read_ids(args.init))
+            print(f"Drift check set up with {n} video(s); the next run makes the baseline.")
+        elif args.now:
+            backlog_drift.request(args.dir)
+            print(
+                "Drift check asked for; the running annotator does it at its next chunk boundary."
+            )
+        else:
+            runs = backlog_drift.summaries(args.dir)
+            print(
+                f"{len(backlog_drift.drift_ids(args.dir))} video(s) in the check; {len(runs)} run(s)."
+            )
+            for summary in runs:
+                print("  " + backlog_drift.describe(summary))
+            due_at = backlog_drift.next_due(args.dir)
+            if due_at:
+                print(f"Next run due {due_at.astimezone():%Y-%m-%d %H:%M}.")
     elif args.command == "retry-failed":
         only = _read_ids(args.file) if args.file else None
         print(f"{backlog.retry_failed(item_ids=only):,} failed video(s) listed again.")
@@ -334,6 +457,8 @@ def main(argv=None) -> int:
                 stop_requested=lambda: stop["asked"],
                 wait_when_empty=not args.exit_when_empty,
                 log=daily_log(args.log_dir) if args.log_dir else None,
+                media_ahead_dir=None if args.no_media_ahead else args.media_ahead_dir,
+                drift_dir=args.drift_dir,
             )
         except BaseException as exc:
             notify(f"Backlog annotation stopped on an error: {exc!r}")

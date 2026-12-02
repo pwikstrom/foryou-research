@@ -417,6 +417,13 @@ def machine_file_suffix() -> str:
     return f"_{tag}" if tag else ""
 
 
+# Seconds one call may take before the batch stops waiting for it: a Gemini
+# call (matches http_options_timeout), and a local model's item (the first one
+# also loads the model, ~1-2 min, on top of ~30-60 s of inference).
+GEMINI_PER_CALL_SECONDS = 180
+LOCAL_PER_CALL_SECONDS = 600
+
+
 def call_machine_threads(
     interesting_videos=None,
     max_workers=50,
@@ -455,9 +462,14 @@ def call_machine_threads(
     annotation_versioning.ensure_active_version_registered()
 
     results_by_index = {}
+    # When each item's worker actually began. Every item is submitted at once,
+    # but a pool of ``max_workers`` threads starts the later ones only as
+    # earlier ones finish, so an item's time limit runs from here.
+    start_times: dict[int, float] = {}
 
     def worker(idx_video):
         idx, video = idx_video
+        start_times[idx] = time.time()
 
         # Stagger the first wave of requests: a burst of simultaneous calls to
         # the Gemini API tends to fail, and a short randomized sleep avoids it.
@@ -512,7 +524,7 @@ def call_machine_threads(
     # pool needs to process, with 1.5x safety margin plus startup-jitter buffer.
     # Gemini: matches http_options_timeout (ms→s). Local backend: the first
     # item also loads the model (~1-2 min) on top of ~30-60s inference.
-    _per_call_seconds = 180 if _is_gemini_api else 600
+    _per_call_seconds = GEMINI_PER_CALL_SECONDS if _is_gemini_api else LOCAL_PER_CALL_SECONDS
     _safety_margin = 1.5
     _startup_sleep = 3 + max_workers / 2  # upper bound of worker() sleep
     _waves = max(1, (len(interesting_videos) + max_workers - 1) // max_workers)
@@ -554,13 +566,16 @@ def call_machine_threads(
         )
 
         # Collect results, bounding EACH worker by its own per-item deadline
-        # (measured from when it was submitted) rather than only the wave-scaled
-        # whole-batch deadline. A single hung Gemini call — the SDK
-        # http_options_timeout is "not always honored" — would otherwise hold the
-        # entire batch open until batch_deadline; per-item bounding abandons just
-        # that straggler ~one per-call budget after it started. A normal call
-        # (<= per-call budget) is never cut short; batch_deadline stays as an
-        # absolute backstop.
+        # (measured from when its worker began, not from when it was submitted)
+        # rather than only the wave-scaled whole-batch deadline. A single hung
+        # Gemini call — the SDK http_options_timeout is "not always honored" —
+        # would otherwise hold the entire batch open until batch_deadline;
+        # per-item bounding abandons just that straggler ~one per-call budget
+        # after it started. A normal call (<= per-call budget) is never cut
+        # short, however long it waited for a free worker; an item that has not
+        # begun is bounded only by batch_deadline, the absolute backstop.
+        # (Measured from submission, the last items of a slow batch ran out of
+        # time before they began: 43 of the first local Qwen pilot's 10,000.)
         per_item_deadline = _per_call_seconds * _safety_margin + _retry_backoff
         wait_start = time.time()
         outstanding = set(range(len(futures)))
@@ -573,7 +588,7 @@ def call_machine_threads(
                     idx, res = fut.result()
                     results_by_index[idx] = res
                     outstanding.discard(i)
-                elif now - submit_times[fut] > per_item_deadline:
+                elif i in start_times and now - start_times[i] > per_item_deadline:
                     # Blew its per-item deadline — stop waiting; the DNF block
                     # below records it and shutdown(cancel_futures) abandons it.
                     timed_out.append(i)

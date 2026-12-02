@@ -28,6 +28,13 @@ public version. Entries below describe the Hub as it stands at that release.
 
 ### Added
 
+- **A second machine fetches videos ahead and checks itself weekly.** The
+  backlog annotator downloads each chunk's videos ahead of the local model
+  (`--no-media-ahead` to turn it off), takes 200 videos per chunk instead of
+  50, and, with a drift folder set (`--drift-dir` or `FYP_BACKLOG_DRIFT_DIR`),
+  annotates a fixed set of videos again once a week and reports whether the
+  answers still match the first run (`backlog_annotator drift`).
+
 - **Corrections that bring annotation versions into one embedding space**
   (`fyp/analysis/embedding_correction.py`). Videos annotated by different
   versions (an older Gemini, a local Qwen) sit in slightly different places
@@ -225,6 +232,11 @@ public version. Entries below describe the Hub as it stands at that release.
   contract's answer next to every submitted coder's, and the coders' notes.
 
 ### Fixed
+
+- **A video's annotation time limit runs from when it starts.** It ran from
+  when the whole batch was handed over, so in a slow stretch the last videos
+  of a batch were recorded as timed out before they had begun (43 of the
+  first 10,000 videos annotated on a second machine).
 
 - **Adding a study's videos to the second machine's backlog now finds them.**
   The lookup read the study's stored dataset, which holds only annotated

@@ -615,7 +615,7 @@ The two annotators never share a queue:
 - **The second machine** reads the **backlog**, `cache/annotate_backlog.json`,
   through `web_interface/workers/backlog_annotator.py`. The backlog has three
   **lanes**, taken in this order: `urgent` (videos an admin named), `coverage`
-  and `rest`. The machine takes 50 videos at a time by writing a **claim**
+  and `rest`. The machine takes 200 videos at a time (`--chunk`) by writing a **claim**
   (`cache/annotate_backlog_claims.json`, heartbeat every 60 s, stale after
   15 min). A claim removes nothing from the backlog, so a killed process
   loses only its chunk, which is taken again once the claim is stale. Claims
@@ -650,6 +650,7 @@ python -m web_interface.workers.backlog_annotator add --collection <id> --lane c
 python -m web_interface.workers.backlog_annotator add --all            # every annotatable video, to the last lane
 python -m web_interface.workers.backlog_annotator pause                # also: resume, retry-failed, empty [--lane], remove --file ids.txt
 python -m web_interface.workers.backlog_annotator retry-failed --file ids.txt   # only these failed videos; without --file, all of them
+python -m web_interface.workers.backlog_annotator drift --init ids.txt # set up the weekly drift check (below); also: drift --now, drift
 ```
 
 Two environment variables make a machine a second annotator. Neither is ever
@@ -659,6 +660,7 @@ set on the hosted Hub:
 |---|---|
 | `FYP_ANNOTATION_BACKEND` | This machine's annotator (a backend id or variant, e.g. `qwen_local`). Goes before the shared admin setting, for this process and the workers it starts. Required by `backlog_annotator run`. |
 | `FYP_ANNOTATION_MACHINE` | Tag added to this machine's raw result file names. `backlog_annotator run` defaults it to the host name. |
+| `FYP_BACKLOG_DRIFT_DIR` | Optional. The weekly drift check's folder on this machine (or `--drift-dir`); without it there is no drift check. |
 
 **Prerequisites (once):** the deployed commit (as for the scrape drain: the
 annotation contract is code-baked); `gcloud auth application-default login`
@@ -703,3 +705,30 @@ then `exec`s the command above without `caffeinate`, so that a stop signal
 reaches the annotator itself. The first consolidation after the local model's
 annotation version is registered re-derives every item's view once (the view
 rule's name then lists the yielding versions).
+
+**Fetching ahead.** `run` downloads each chunk's videos a few at a time ahead
+of the model into a local folder (default `<temp>/fyp_media_ahead`, at most 16
+waiting; `--media-ahead-dir`, or `--no-media-ahead` to download each video
+only when it is needed). The model copies find the folder through
+`FYP_MEDIA_AHEAD_DIR`, which `run` sets before they start
+(`fyp/annotation/backends/media_ahead.py`); a video not fetched yet is
+downloaded as before. Each video's time limit runs from when its own
+annotation starts, not from when its chunk was handed over, so a slow stretch
+in a large chunk no longer cuts off the chunk's last videos.
+
+**Weekly drift check.** With a drift folder set, `run` annotates a fixed set of
+videos again once a week, between chunks, and compares the answers with the
+first run (`web_interface/services/backlog_drift.py`). The local model answers
+with temperature 0, so a stable setup gives the same answers; the check counts
+identical answers and agreeing fields, and reports a run as drifted when fewer
+than 90% of fields agree (a macOS notification, and a line in `status`).
+Nothing is written to the shared storage except the summary in the worker's
+status. Set it up once with about 50 videos that have been annotated before,
+for example from a calibration set:
+
+```bash
+python -m web_interface.workers.backlog_annotator drift --dir ~/fyp_local/drift --init drift_ids.txt
+```
+
+The first run makes the baseline; `drift --now` asks for a run at the next
+chunk boundary; `drift` lists the runs.
