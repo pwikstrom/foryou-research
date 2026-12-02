@@ -286,25 +286,31 @@ def test_a_study_names_the_videos_its_collections_viewed(monkeypatch):
 
     seen = {}
 
-    def _load(storage_location, filename, columns, filters):
+    def _load(storage_location, filename, columns, filters=None):
         seen.update(location=storage_location, filename=filename, filters=filters)
         return pd.DataFrame(
             {
-                "collection_id": ["b", "a", "a", "a", "a"],
                 "item_id": ["3", "2", "1", "1", "9"],
                 "activity_type": ["play", "play", "observe", "play", "like"],
-                "local_timestamp": pd.to_datetime(
-                    ["2026-01-01", "2026-01-03", "2026-01-02", "2026-01-04", "2026-01-01"]
+                "utc_timestamp": pd.to_datetime(
+                    ["2026-01-01", "2026-01-03", "2026-01-02", "2026-01-04", "2026-01-05"]
                 ),
             }
         )
 
     monkeypatch.setattr(study_data, "get_study_frame_collections", lambda study: {"a", "b"})
     monkeypatch.setattr(data_io, "load_parquet_selective", _load)
-    # Viewed videos only, collection by collection, each in viewing order, once each.
+    # Viewed videos only, once each, by the last time anyone watched them, most recent first.
     assert backlog.study_item_ids("s") == ["1", "2", "3"]
     assert seen["location"] == "recoded" and seen["filename"] == ce.RECODED_FILENAME
     assert seen["filters"] == [("collection_id", "in", ["a", "b"])]
 
     monkeypatch.setattr(study_data, "get_study_frame_collections", lambda study: None)
     assert backlog.study_item_ids("unbuilt") == []
+
+    # Every collection, then every annotatable video: viewed ones by recency, the rest after.
+    assert backlog.viewed_item_ids() == ["1", "2", "3"] and seen["filters"] is None
+    monkeypatch.setattr(
+        backlog, "eligible_ids", lambda ids=None, retry_ids=(): ["7", "3", "1", "8"]
+    )
+    assert backlog.all_eligible_by_recent_viewing() == ["1", "3", "7", "8"]

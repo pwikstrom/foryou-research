@@ -296,46 +296,77 @@ def retry_failed(lane: str = "rest", item_ids=None) -> int:
     return out["n"]
 
 
+def viewed_item_ids(collections=None) -> list[str]:
+    """Videos the donors viewed, most recently viewed first.
+
+    The backlog's order: a video's place is the last time any donor watched it,
+    in UTC, so donors in different time zones are ranked on one clock.
+
+    Args:
+        collections: Only these collections' viewing (``None`` = every
+            collection; an empty collection gives an empty list).
+
+    Returns:
+        Video ids, each once.
+    """
+    from fyp.core.activity_vocabulary import VIDEO_VIEW_TYPES
+    from web_interface.services import collection_enrichment as ce
+
+    read = {}
+    if collections is not None:
+        collections = sorted(str(c) for c in collections)
+        if not collections:
+            return []
+        read["filters"] = [("collection_id", "in", collections)]
+    frame = data_io.load_parquet_selective(
+        storage_location="recoded",
+        filename=ce.RECODED_FILENAME,
+        columns=["item_id", "activity_type", "utc_timestamp"],
+        **read,
+    )
+    if frame is None or frame.empty:
+        return []
+    ids = frame["item_id"].astype(str)
+    views = frame["activity_type"].astype(str).isin(VIDEO_VIEW_TYPES) & frame["item_id"].notna()
+    views &= ids != ""
+    last = frame.loc[views, "utc_timestamp"].groupby(ids[views], sort=False).max()
+    return list(last.sort_values(ascending=False, kind="stable").index)
+
+
 def study_item_ids(study_name: str) -> list[str]:
-    """Every video the donors of a study's collections viewed, in viewing order.
+    """Every video the donors of a study's collections viewed, most recent first.
 
     A study's stored dataset holds only annotated videos, so it can never name
     the ones still waiting. The videos come from the viewing activity of the
     collections in the study's frame instead, read in one pass.
 
     Returns:
-        Video ids, collection by collection, each in viewing order; empty when
-        the study has not been built.
+        Video ids (see :func:`viewed_item_ids`); empty when the study has not
+        been built.
     """
-    from fyp.core.activity_vocabulary import VIDEO_VIEW_TYPES
-    from web_interface.services import collection_enrichment as ce
     from web_interface.services import study_data
 
     collections = study_data.get_study_frame_collections(study_name)
     if not collections:
         return []
-    frame = data_io.load_parquet_selective(
-        storage_location="recoded",
-        filename=ce.RECODED_FILENAME,
-        columns=["collection_id", "item_id", "activity_type", "local_timestamp"],
-        filters=[("collection_id", "in", sorted(str(c) for c in collections))],
-    )
-    if frame is None or frame.empty:
-        return []
-    frame = frame[frame["activity_type"].astype(str).isin(VIDEO_VIEW_TYPES)]
-    frame = frame[frame["item_id"].notna() & (frame["item_id"].astype(str) != "")]
-    frame = frame.sort_values(["collection_id", "local_timestamp"], kind="stable")
-    return list(dict.fromkeys(frame["item_id"].astype(str)))
+    return viewed_item_ids(collections)
 
 
 def collection_item_ids(collection_id: str) -> list[str]:
-    """Every video a collection's donor viewed, in viewing order."""
-    from web_interface.services import collection_enrichment as ce
+    """Every video a collection's donor viewed, most recent first."""
+    return viewed_item_ids([collection_id])
 
-    activity = ce.load_activity(collection_id)
-    if activity is None or activity.empty:
-        return []
-    return list(dict.fromkeys(activity.sort_values("day")["item_id"].astype(str)))
+
+def all_eligible_by_recent_viewing() -> list[str]:
+    """Every video that may be annotated, most recently viewed first.
+
+    Videos that may be annotated but that no donor viewed (only liked, say)
+    come last, in the stored order.
+    """
+    rank = {item_id: k for k, item_id in enumerate(viewed_item_ids())}
+    last = len(rank)
+    eligible = eligible_ids()
+    return sorted(eligible, key=lambda item_id: rank.get(item_id, last))
 
 
 def add_from(

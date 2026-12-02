@@ -638,7 +638,8 @@ The two annotators never share a queue:
 
 **Steering it.** On the hosted Hub, Admin → Backends → Second machine adds or
 removes a study's or a collection's videos (to a lane, optionally at its
-front), pauses, empties a lane and lists failed videos again; it needs the
+front; videos are always listed most recently viewed first, by the last time
+any donor watched them), pauses, empties a lane and lists failed videos again; it needs the
 Backends permission. Data Pipeline → Annotation shows one read-only line,
 and the daily operations report turns red when videos remain but the machine
 has gone quiet. The same actions exist as commands on the second machine:
@@ -647,7 +648,7 @@ has gone quiet. The same actions exist as commands on the second machine:
 python -m web_interface.workers.backlog_annotator status
 python -m web_interface.workers.backlog_annotator add --study "My study" --front
 python -m web_interface.workers.backlog_annotator add --collection <id> --lane coverage
-python -m web_interface.workers.backlog_annotator add --all            # every annotatable video, to the last lane
+python -m web_interface.workers.backlog_annotator add --all            # every annotatable video, to the last lane, most recently viewed first
 python -m web_interface.workers.backlog_annotator pause                # also: resume, retry-failed, empty [--lane], remove --file ids.txt
 python -m web_interface.workers.backlog_annotator retry-failed --file ids.txt   # only these failed videos; without --file, all of them
 python -m web_interface.workers.backlog_annotator drift --init ids.txt # set up the weekly drift check (below); also: drift --now, drift

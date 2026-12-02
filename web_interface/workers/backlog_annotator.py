@@ -350,7 +350,11 @@ def main(argv=None) -> int:
     source.add_argument("--study", help="A study's videos that still need annotating")
     source.add_argument("--collection", help="A collection's videos that still need annotating")
     source.add_argument("--file", help="A text file with one video id per line")
-    source.add_argument("--all", action="store_true", help="Every video that may be annotated")
+    source.add_argument(
+        "--all",
+        action="store_true",
+        help="Every video that may be annotated, most recently viewed first",
+    )
     p_add.add_argument("--lane", choices=backlog.LANES, default=None)
     p_add.add_argument("--front", action="store_true", help="Put them at the front of the lane")
     p_remove = sub.add_parser("remove", help="Take videos out of the backlog")
@@ -380,7 +384,9 @@ def main(argv=None) -> int:
         print(status_text())
     elif args.command == "add":
         if args.all:
-            out = backlog.add(backlog.eligible_ids(), lane=args.lane or "rest", front=args.front)
+            out = backlog.add(
+                backlog.all_eligible_by_recent_viewing(), lane=args.lane or "rest", front=args.front
+            )
             print(f"Added {out['added']:,} video(s). Lanes: {out['lanes']}")
         else:
             out = backlog.add_from(

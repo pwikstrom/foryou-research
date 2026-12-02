@@ -34,6 +34,9 @@ public version. Entries below describe the Hub as it stands at that release.
   50, and, with a drift folder set (`--drift-dir` or `FYP_BACKLOG_DRIFT_DIR`),
   annotates a fixed set of videos again once a week and reports whether the
   answers still match the first run (`backlog_annotator drift`).
+- **The backlog is filled most recently viewed first.** Videos added from all
+  collections, a study or a collection are listed by the last time any donor
+  watched them (in UTC), newest first, instead of collection by collection.
 
 - **Corrections that bring annotation versions into one embedding space**
   (`fyp/analysis/embedding_correction.py`). Videos annotated by different
