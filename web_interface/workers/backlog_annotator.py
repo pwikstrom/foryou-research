@@ -478,5 +478,9 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     code = main()
+    # os._exit skips the usual flush, so output going to a pipe or a file
+    # (``status | less``, a log) would be lost without these.
+    sys.stdout.flush()
+    sys.stderr.flush()
     # A stuck worker thread must not keep the process alive (as in run_queue_annotator).
     os._exit(code)
