@@ -135,6 +135,70 @@ def test_a_batch_stores_rows_and_raw_material(fields, extracted_dir, tmp_path):
     assert store.load_raw(sound) == b"ogg"
 
 
+def _stored_rows():
+    import pandas as pd
+
+    import fyp.core.data_io as data_io
+
+    frames = [
+        data_io.load_parquet_selective(
+            storage_location=store.LOCATION,
+            filename=name,
+            columns=["item_id", "field", "ok", "raw_file", "raw_where", "raw_bytes"],
+        )
+        for name in store.list_shards()
+    ]
+    return pd.concat(frames, ignore_index=True).set_index("field")
+
+
+def test_raw_material_goes_to_the_machines_raw_folder(fields, extracted_dir, tmp_path, monkeypatch):
+    disk = tmp_path / "raw_disk"
+    monkeypatch.setitem(get_config(), "extraction", {"raw_folder": str(disk)})
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"mp4")
+    batch = _batch(fields, {"111": [f["name"] for f in fields]}, FakeEngine())
+    batch.submit("111", "tiktok", str(video)).result()
+    assert batch.finish()["fields_made"] == 4
+
+    stills = store.raw_name("stills", "111", "tiktok", fields[0]["version"], "zip")
+    assert (disk / stills).exists() and not (extracted_dir / stills).exists()
+    rows = _stored_rows()
+    assert rows.loc["stills", "raw_where"] == "disk" and rows.loc["stills", "raw_file"] == stills
+    assert rows.loc["soundtrack", "raw_where"] == "disk"
+    assert store.load_raw(stills, "disk")[:2] == b"PK"  # a zip
+    assert store.load_raw(stills, "data") is None
+
+
+def test_raw_material_is_never_put_in_the_bucket(monkeypatch, tmp_path):
+    monkeypatch.setitem(get_config(), "extraction", {})
+    monkeypatch.setitem(get_config()["data_io"], "use_gcs_for_data", True)
+    assert store.raw_place() == ("", None)
+    monkeypatch.setitem(get_config(), "extraction", {"raw_folder": str(tmp_path)})
+    assert store.raw_place() == ("disk", str(tmp_path))
+    monkeypatch.setitem(get_config()["data_io"], "use_gcs_for_data", False)
+    monkeypatch.setitem(get_config(), "extraction", {})
+    assert store.raw_place() == ("data", None)
+
+
+def test_with_keep_raw_off_only_the_vectors_are_stored(
+    fields, extracted_dir, tmp_path, monkeypatch
+):
+    monkeypatch.setitem(
+        get_config(), "extraction", {"keep_raw": False, "raw_folder": str(tmp_path)}
+    )
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"mp4")
+    batch = _batch(fields, {"111": [f["name"] for f in fields]}, FakeEngine())
+    batch.submit("111", "tiktok", str(video)).result()
+    assert batch.finish()["fields_made"] == 4
+    rows = _stored_rows()
+    assert rows.loc["stills", "raw_file"] == "" and rows.loc["stills", "raw_where"] == ""
+    assert bool(rows.loc["soundtrack", "ok"]) and rows.loc["soundtrack", "raw_file"] == ""
+    assert not list(extracted_dir.glob("raw/**/*.zip")) and not list(tmp_path.glob("raw/**/*"))
+    assert store.needs(["111"], fields) == {}
+    assert len(store.load_vectors("picture_vector", fields[2]["version"])[0]) == 1
+
+
 def test_only_needed_fields_are_kept_but_sources_are_made(fields, extracted_dir, tmp_path):
     video = tmp_path / "v.mp4"
     video.write_bytes(b"mp4")

@@ -48,6 +48,8 @@ def extraction_cf() -> dict:
         "hf_home": "",
         "offline": False,
         "item_timeout_seconds": 300,
+        "keep_raw": True,
+        "raw_folder": "",
     }
     return {**defaults, **stored}
 

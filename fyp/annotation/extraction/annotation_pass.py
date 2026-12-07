@@ -34,6 +34,65 @@ def enabled() -> bool:
         return False
 
 
+VECTOR_KINDS = ("picture_vector", "sound_vector")
+
+
+def remake_vectors(item_id, platform: str | None = None) -> dict:
+    """Make one video's picture and sound vectors again, storing nothing.
+
+    For the weekly drift check (``web_interface/services/backlog_drift.py``):
+    the video is fetched as in the annotation pass and removed afterwards.
+
+    Returns:
+        ``{field name: {"version", "ok", "error", "vector"}}`` for the
+        contract's vector fields; ``vector`` is a list of floats, or None.
+    """
+    from fyp.annotation.backends import media_ahead
+    from fyp.annotation.extraction.engine import decode_vector
+
+    fields = spec.extracted_fields()
+    by_name = {f["name"]: f for f in fields}
+    wanted = [f["name"] for f in fields if f["makes"] in VECTOR_KINDS]
+    if not wanted:
+        return {}
+
+    def _failed(error: str) -> dict:
+        return {
+            n: {"version": by_name[n]["version"], "ok": False, "error": error, "vector": None}
+            for n in wanted
+        }
+
+    path, cleanup = media_ahead.fetch(str(item_id), platform)
+    if path is None:
+        return _failed("media not found")
+    work_dir = tempfile.mkdtemp(prefix="fyp_drift_")
+    payload = [
+        {k: f[k] for k in ("name", "tool", "from", "settings", "version")}
+        for f in spec.with_sources(fields, wanted)
+    ]
+    try:
+        result = runner.get_engine().run(os.path.abspath(path), work_dir, payload)
+    except Exception as exc:
+        return _failed(f"{type(exc).__name__}: {exc}"[:300])
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        if cleanup is not None:
+            cleanup()
+    out = {}
+    for name in wanted:
+        made = result["fields"].get(name) or {}
+        vector = None
+        if made.get("ok") and made.get("vector"):
+            vector = [float(v) for v in decode_vector(made["vector"], made["dim"])]
+        out[name] = {
+            "version": by_name[name]["version"],
+            "ok": bool(made.get("ok")),
+            "error": made.get("error") or "",
+            "vector": vector,
+        }
+    return out
+
+
 class BatchExtraction:
     """What one batch's videos still need, the work in flight, and its rows.
 
@@ -52,6 +111,8 @@ class BatchExtraction:
         self.done: set[str] = set()
         self.stored_file: str | None = None
         self._by_name = {f["name"]: f for f in fields}
+        # Whether this machine keeps the stills and soundtrack (store.raw_place).
+        self.keep_raw = bool(store.raw_place()[0])
         self._lock = threading.Lock()
         self._pool = ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="extract")
 
@@ -167,16 +228,20 @@ class BatchExtraction:
 
         makes = field["makes"]
         if makes == "stills":
-            name = store.raw_name(field["name"], item_id, platform, field["version"], "zip")
-            size = store.save_raw(name, store.zip_files(made["files"]))
-            return {"raw_file": name, "raw_bytes": size, "count": made["count"]}
+            kept = {}
+            if self.keep_raw:
+                name = store.raw_name(field["name"], item_id, platform, field["version"], "zip")
+                kept = self._kept(name, store.zip_files(made["files"]))
+            return {**kept, "count": made["count"]}
         if makes == "soundtrack":
             if not made.get("has_sound"):
                 return {"has_sound": False}
-            name = store.raw_name(field["name"], item_id, platform, field["version"], "ogg")
-            with open(made["file"], "rb") as handle:
-                size = store.save_raw(name, handle.read())
-            return {"has_sound": True, "raw_file": name, "raw_bytes": size}
+            kept = {}
+            if self.keep_raw:
+                name = store.raw_name(field["name"], item_id, platform, field["version"], "ogg")
+                with open(made["file"], "rb") as handle:
+                    kept = self._kept(name, handle.read())
+            return {"has_sound": True, **kept}
         if makes == "picture_vector":
             dim = made["dim"]
             return {
@@ -193,6 +258,13 @@ class BatchExtraction:
                 "count": made.get("windows"),
             }
         raise ValueError(f"nothing known about keeping '{makes}'")
+
+    @staticmethod
+    def _kept(name: str, data: bytes) -> dict:
+        where, size = store.save_raw(name, data)
+        if not where:
+            return {}
+        return {"raw_file": name, "raw_where": where, "raw_bytes": size}
 
     # -- end of the batch ----------------------------------------------------------
 

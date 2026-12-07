@@ -20,6 +20,13 @@ summary in the worker's status::
     summaries.jsonl   one line per run
     state.json        when the last run was, and whether one was asked for
 
+When the machine also makes the contract's extracted fields, the same videos'
+picture and sound vectors are made again too, and compared with the first time
+by how similar each video's vector is (``extracted_baseline.jsonl``; the run's
+vectors in ``runs/<stamp>_extracted.jsonl``). The tools are fixed, so on one
+machine the vectors should come out the same; a new tool version starts a new
+baseline.
+
 The check runs between chunks, never alongside one, so the machine's model
 copies are never asked to hold more than they do for the backlog.
 """
@@ -46,6 +53,11 @@ AGREEMENT_FLOOR = 0.9
 MIN_ANSWERED_SHARE = 0.5
 # Free-text fields compared by how similar their text is, besides exact equality.
 TEXT_FIELDS = ("transcript", "video_story", "main_activity")
+EXTRACTED_BASELINE_FILE = "extracted_baseline.jsonl"
+# Below this similarity (cosine) between a video's vector now and in the
+# baseline, the extracted fields are reported as drifted (provisional, like
+# AGREEMENT_FLOOR: fixed tools on one machine should give 1.0 or very near it).
+VECTOR_FLOOR = 0.999
 
 
 def default_dir() -> str | None:
@@ -206,7 +218,126 @@ def compare(baseline: dict, current: dict) -> dict:
     }
 
 
-def run(directory: str, annotate_one, platform_by_id: dict | None = None, workers: int = 1):
+def _cosine(a, b) -> float | None:
+    import numpy as np
+
+    a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
+    if a.shape != b.shape or not a.size:
+        return None
+    norm = float(np.linalg.norm(a) * np.linalg.norm(b))
+    return float(a @ b / norm) if norm else None
+
+
+def _versions(rows: dict) -> dict:
+    out = {}
+    for row in rows.values():
+        for name, made in (row.get("fields") or {}).items():
+            if made.get("version"):
+                out[name] = made["version"]
+    return out
+
+
+def compare_vectors(baseline: dict, current: dict) -> dict:
+    """Compare two runs' extracted vectors, by video and field.
+
+    Args:
+        baseline: ``{item_id: {"fields": {name: {"version", "vector"}}}}``.
+        current: The same for this run.
+
+    Returns:
+        ``{name: {"videos", "lowest", "median"}}``: how many videos have the
+        field in both runs at the same version, and the lowest and median
+        similarity of their vectors.
+    """
+    sims: dict[str, list[float]] = {}
+    for item_id, row in current.items():
+        old_fields = (baseline.get(item_id) or {}).get("fields") or {}
+        for name, made in (row.get("fields") or {}).items():
+            old = old_fields.get(name) or {}
+            if not made.get("vector") or not old.get("vector"):
+                continue
+            if made.get("version") != old.get("version"):
+                continue
+            sim = _cosine(made["vector"], old["vector"])
+            if sim is not None:
+                sims.setdefault(name, []).append(sim)
+    out = {}
+    for name, values in sorted(sims.items()):
+        values = sorted(values)
+        out[name] = {
+            "videos": len(values),
+            "lowest": round(values[0], 6),
+            "median": round(values[len(values) // 2], 6),
+        }
+    return out
+
+
+def run_extracted(directory: str, extract_one, platform_by_id: dict | None = None) -> dict:
+    """Make the check's videos' extracted vectors again and compare with the baseline.
+
+    Args:
+        directory: The check's folder.
+        extract_one: ``(item_id, platform=...) -> {name: {"version", "ok",
+            "vector", "error"}}``; nothing is written to the shared storage.
+        platform_by_id: Each video's platform.
+
+    Returns:
+        The extracted part of the run's summary. The first run (or the first
+        after a field's version changed, when the old baseline is kept under a
+        dated name) makes the baseline; ``"drifted"`` is True when a video's
+        vector is less similar than :data:`VECTOR_FLOOR` to its baseline.
+    """
+    ids = drift_ids(directory)
+    started = _now()
+    platforms = platform_by_id or {}
+    rows = []
+    for item_id in ids:
+        try:
+            made = extract_one(item_id, platform=platforms.get(item_id)) or {}
+            rows.append({"item_id": item_id, "fields": made})
+        except Exception as exc:
+            rows.append({"item_id": item_id, "fields": {}, "error": f"{exc!r}"[:300]})
+    run_path = os.path.join(RUNS_DIR, f"{started:%Y%m%dT%H%M%S}_extracted.jsonl")
+    _write_rows(_path(directory, run_path), rows)
+
+    current = {r["item_id"]: r for r in rows}
+    made_ok = sum(any(f.get("vector") for f in r["fields"].values()) for r in rows)
+    versions = _versions(current)
+    summary = {"videos": len(ids), "made": made_ok, "versions": versions}
+    baseline_path = _path(directory, EXTRACTED_BASELINE_FILE)
+    baseline = _read_rows(baseline_path)
+    if baseline and _versions(baseline) != versions and made_ok:
+        os.replace(
+            baseline_path,
+            _path(directory, f"extracted_baseline_until_{_now():%Y%m%dT%H%M%S}.jsonl"),
+        )
+        baseline = {}
+    if made_ok < max(1, MIN_ANSWERED_SHARE * len(ids)):
+        summary.update({"baseline": False, "failed": True, "drifted": None})
+    elif not baseline:
+        _write_rows(baseline_path, rows)
+        summary.update({"baseline": True, "drifted": False})
+    else:
+        fields = compare_vectors(baseline, current)
+        lowest = min((f["lowest"] for f in fields.values()), default=None)
+        summary.update(
+            {
+                "baseline": False,
+                "fields": fields,
+                "lowest": lowest,
+                "drifted": lowest is None or lowest < VECTOR_FLOOR,
+            }
+        )
+    return summary
+
+
+def run(
+    directory: str,
+    annotate_one,
+    platform_by_id: dict | None = None,
+    workers: int = 1,
+    extract_one=None,
+):
     """Annotate the check's videos once and compare with the baseline.
 
     Args:
@@ -215,6 +346,9 @@ def run(directory: str, annotate_one, platform_by_id: dict | None = None, worker
             annotator (nothing is written to the shared storage).
         platform_by_id: Each video's platform.
         workers: Videos annotated at the same time (the model copies).
+        extract_one: When this machine makes extracted fields, ``(item_id,
+            platform=...) -> {name: {...}}`` making a video's vectors again
+            (:func:`run_extracted`); its result is the summary's ``extracted``.
 
     Returns:
         The run's summary (also appended to ``summaries.jsonl``); ``"drifted"``
@@ -269,6 +403,14 @@ def run(directory: str, annotate_one, platform_by_id: dict | None = None, worker
                 "drifted": agreement is None or agreement < AGREEMENT_FLOOR,
             }
         )
+    if extract_one is not None:
+        try:
+            extracted = run_extracted(directory, extract_one, platforms)
+        except Exception as exc:
+            extracted = {"failed": True, "drifted": None, "error": f"{exc!r}"[:300]}
+        summary["extracted"] = extracted
+        if extracted.get("drifted"):
+            summary["drifted"] = True
     with open(_path(directory, SUMMARIES_FILE), "a", encoding="utf-8") as handle:
         handle.write(json.dumps(summary, default=str) + "\n")
     _write_json(
@@ -295,10 +437,30 @@ def summaries(directory: str) -> list[dict]:
     return out
 
 
+def describe_extracted(extracted: dict | None) -> str:
+    """The extracted fields' part of a run, in plain words ("" when none)."""
+    if not extracted:
+        return ""
+    if extracted.get("failed"):
+        return f"vectors FAILED ({extracted.get('made', 0)} of {extracted.get('videos', 0)} made)"
+    if extracted.get("baseline"):
+        return f"vectors baseline made from {extracted.get('made', 0)} videos"
+    lowest = extracted.get("lowest")
+    low = f"{lowest:.4f}" if isinstance(lowest, float) else "n/a"
+    return f"vectors lowest similarity {low}" + ("  DRIFTED" if extracted.get("drifted") else "")
+
+
 def describe(summary: dict | None) -> str:
     """One plain line about a run."""
     if not summary:
         return "no run yet"
+    extra = describe_extracted(summary.get("extracted"))
+    if extra:
+        return f"{_describe_coded(summary)}; {extra}"
+    return _describe_coded(summary)
+
+
+def _describe_coded(summary: dict) -> str:
     day = str(summary.get("at", ""))[:10]
     if summary.get("failed"):
         return (

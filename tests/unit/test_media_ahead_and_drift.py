@@ -253,3 +253,71 @@ def test_a_run_with_too_few_answers_fails_and_makes_no_baseline(tmp_path):
     backlog_drift.request(folder)
     second = backlog_drift.run(folder, _annotator({i: {"x": 1} for i in "abc"}))
     assert second["baseline"] is True
+
+
+def _extractor(vectors, version="ex_p1"):
+    """``(item_id, platform) -> fields``, the vectors given per video."""
+
+    def extract_one(item_id, platform=None):
+        vec = vectors.get(item_id)
+        return {
+            "picture_vector": {
+                "version": version,
+                "ok": vec is not None,
+                "error": "" if vec is not None else "media not found",
+                "vector": vec,
+            }
+        }
+
+    return extract_one
+
+
+def test_extracted_vectors_are_checked_beside_the_answers(tmp_path):
+    folder = str(tmp_path)
+    backlog_drift.init(folder, ["a", "b"])
+    answers = _annotator({"a": {"x": 1}, "b": {"x": 2}})
+    same = {"a": [1.0, 0.0, 0.0], "b": [0.0, 1.0, 0.0]}
+
+    first = backlog_drift.run(folder, answers, extract_one=_extractor(same))
+    assert first["extracted"]["baseline"] is True and first["extracted"]["made"] == 2
+    assert os.path.exists(os.path.join(folder, backlog_drift.EXTRACTED_BASELINE_FILE))
+
+    second = backlog_drift.run(folder, answers, extract_one=_extractor(same))
+    assert second["extracted"]["fields"]["picture_vector"] == {
+        "videos": 2,
+        "lowest": 1.0,
+        "median": 1.0,
+    }
+    assert second["drifted"] is False and second["extracted"]["drifted"] is False
+    assert "vectors lowest similarity 1.0000" in backlog_drift.describe(second)
+
+    moved = {"a": [1.0, 0.1, 0.0], "b": [0.0, 1.0, 0.0]}
+    third = backlog_drift.run(folder, answers, extract_one=_extractor(moved))
+    assert third["extracted"]["lowest"] < backlog_drift.VECTOR_FLOOR
+    # The answers are unchanged, but the vectors drifted: the run is reported.
+    assert third["field_agreement"] == 1.0 and third["drifted"] is True
+    assert backlog_drift.describe(third).endswith("DRIFTED")
+
+
+def test_a_new_tool_version_starts_a_new_vector_baseline(tmp_path):
+    folder = str(tmp_path)
+    backlog_drift.init(folder, ["a"])
+    answers = _annotator({"a": {"x": 1}})
+    backlog_drift.run(folder, answers, extract_one=_extractor({"a": [1.0, 0.0]}))
+    newer = backlog_drift.run(
+        folder, answers, extract_one=_extractor({"a": [0.0, 1.0]}, version="ex_p2")
+    )
+    assert newer["extracted"]["baseline"] is True and newer["drifted"] is False
+    kept = [n for n in os.listdir(folder) if n.startswith("extracted_baseline_until_")]
+    assert len(kept) == 1
+
+
+def test_vectors_that_cannot_be_made_fail_the_vector_part_only(tmp_path):
+    folder = str(tmp_path)
+    backlog_drift.init(folder, ["a", "b"])
+    answers = _annotator({"a": {"x": 1}, "b": {"x": 2}})
+    result = backlog_drift.run(folder, answers, extract_one=_extractor({}))
+    assert result["baseline"] is True  # the answers made their baseline
+    assert result["extracted"]["failed"] is True
+    assert not os.path.exists(os.path.join(folder, backlog_drift.EXTRACTED_BASELINE_FILE))
+    assert "vectors FAILED" in backlog_drift.describe(result)

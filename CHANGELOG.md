@@ -28,6 +28,20 @@ public version. Entries below describe the Hub as it stands at that release.
 
 ### Added
 
+- **Picture and sound in the annotation pass.** The annotation contract can
+  declare extracted fields (`[[extracted]]`) beside the coded ones: eight
+  stills, the soundtrack, and picture (SigLIP 2) and sound (CLAP) vectors,
+  taken from the video file by fixed tools with fixed settings. They have
+  their own versions, so every existing annotation version is unchanged. A
+  machine with `[extraction] enabled = true` makes them in the same pass as
+  the coding, from one fetch of each video; the tools run in a process of
+  their own under the Python named in `[extraction] python` (they need torch
+  and transformers). Rows go to the new `extracted` location; the stills and
+  soundtrack stay on that machine's disk (`raw_folder`), never in the bucket.
+  The second machine's weekly drift check compares the vectors too. Off by
+  default; the Hub does not read the vectors yet
+  ([decision 0030](docs/decisions/0030-extracted-fields-in-the-annotation-contract.md)).
+
 - **A second machine fetches videos ahead and checks itself weekly.** The
   backlog annotator downloads each chunk's videos ahead of the local model
   (`--no-media-ahead` to turn it off), takes 200 videos per chunk instead of

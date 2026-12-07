@@ -91,6 +91,20 @@ metadata-only keys (`scale`, `role`, `display_name`, `description`): changing
 `desc`, an enum, or the shape mints a new version; relabeling or redescribing
 a column does not.
 
+### Extracted fields
+
+`[[extracted]]` entries in the annotation contract are taken from the video
+file by a fixed tool, in the same annotation pass, and never reach the model:
+`name`, `tool` (`stills`, `soundtrack`, `siglip2`, `clap`), `from` (the
+extracted field it is made from), `desc` (for people only), and the tool's
+settings as further keys. Each gets an `ex_` version from its tool, the
+tool's revision, its settings and its source's version; `desc` is not part of
+it. Coded fields and the `av_` version are untouched by them. The contract
+check refuses unknown tools or settings, values out of range, a missing
+source, and a name a coded field already uses. A machine makes them only with
+`[extraction] enabled` (see [configuration.md](configuration.md) and
+[decision 0030](decisions/0030-extracted-fields-in-the-annotation-contract.md)).
+
 ### Scrape / activity / derived fields
 
 The data contracts share a flatter surface — no prompt, no inference; each

@@ -192,6 +192,12 @@ hf_home = ""
 offline = false
 # A video that takes longer than this is given up, and the tools restarted.
 item_timeout_seconds = 300
+# The stills and soundtrack are kept on the disk of the machine that makes
+# them, never in the bucket. raw_folder: a folder on this machine ("" = with the
+# Hub's own data on a local install; not kept when the Hub's data is in the
+# bucket). keep_raw = false: never kept. The vectors are stored either way.
+keep_raw = true
+raw_folder = ""
 
 
 

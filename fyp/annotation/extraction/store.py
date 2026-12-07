@@ -13,6 +13,13 @@ ever added, never rewritten. In the ``extracted`` storage location:
   run without fetching the video again. ``xx`` is the id's last two
   characters, which keeps folders small on a local disk.
 
+The raw material stays on the disk of the machine that made it, never in the
+bucket (:func:`raw_place`): in ``[extraction] raw_folder`` when that is set,
+with the Hub's own data on a local install, and not at all when the Hub's data
+is in the bucket and no folder is set. Each row says where its raw file is
+(``raw_where``: ``disk`` = the raw folder of the machine in ``machine``,
+``data`` = the Hub's local data, empty = not kept).
+
 Readers take, per video, field and version, the newest row. A field a video
 still **needs** is one with no row at all for its current version; a failed
 row counts as done unless failures are retried (failures are recorded and kept
@@ -64,14 +71,67 @@ def zip_files(paths: list[str]) -> bytes:
     return buffer.getvalue()
 
 
-def save_raw(name: str, data: bytes) -> int:
-    """Store one raw file; returns its size."""
-    return data_io.save_bytes(data=data, storage_location=LOCATION, filename=name)
+def raw_place() -> tuple[str, str | None]:
+    """Where this machine keeps the stills and soundtrack.
+
+    Returns:
+        ``("disk", folder)`` when ``[extraction] raw_folder`` is set;
+        ``("data", None)`` with the Hub's own data when that is on this
+        machine's disk; ``("", None)`` when they are not kept: ``keep_raw`` is
+        off, or the Hub's data is in the bucket and no folder is set.
+    """
+    from fyp.annotation.extraction.runner import extraction_cf
+    from fyp.core.fyp_config import get_config
+
+    cf = extraction_cf()
+    if not cf.get("keep_raw", True):
+        return "", None
+    folder = str(cf.get("raw_folder") or "").strip()
+    if folder:
+        return "disk", os.path.abspath(os.path.expanduser(folder))
+    if get_config().get("data_io", {}).get("use_gcs_for_data"):
+        return "", None
+    return "data", None
 
 
-def load_raw(name: str) -> bytes | None:
-    """One raw file's bytes, or None when it is not there."""
-    return data_io.load_bytes(storage_location=LOCATION, filename=name)
+def save_raw(name: str, data: bytes) -> tuple[str, int]:
+    """Keep one raw file where this machine keeps them (:func:`raw_place`).
+
+    Returns:
+        ``(where, size)``; ``where`` is ``""`` and size 0 when it is not kept.
+    """
+    where, folder = raw_place()
+    if where == "disk":
+        path = os.path.join(folder, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        part = f"{path}.part"
+        with open(part, "wb") as handle:
+            handle.write(data)
+        os.replace(part, path)  # same folder, so never across file systems
+        return where, len(data)
+    if where == "data":
+        return where, int(data_io.save_bytes(data=data, storage_location=LOCATION, filename=name))
+    return "", 0
+
+
+def load_raw(name: str, where: str = "data") -> bytes | None:
+    """One raw file's bytes, or None when it is not here.
+
+    Args:
+        name: The row's ``raw_file``.
+        where: The row's ``raw_where``. A ``disk`` file is read from this
+            machine's raw folder, so only on the machine that made it.
+    """
+    if where == "disk":
+        _, folder = raw_place()
+        path = os.path.join(folder, name) if folder else ""
+        if not path or not os.path.exists(path):
+            return None
+        with open(path, "rb") as handle:
+            return handle.read()
+    if where == "data":
+        return data_io.load_bytes(storage_location=LOCATION, filename=name)
+    return None
 
 
 def _f16(values) -> bytes | None:
@@ -86,7 +146,8 @@ def write_rows(rows: list[dict]) -> str | None:
     Each row: ``item_id``, ``source_platform``, ``field``, ``tool``,
     ``extraction_version``, ``ok``, ``error``, ``seconds``, ``duration``,
     ``has_sound``, ``vector`` and ``per_still`` (float arrays or None),
-    ``count``, ``raw_file``, ``raw_bytes`` and ``libraries`` (a dict).
+    ``count``, ``raw_file``, ``raw_where``, ``raw_bytes`` and ``libraries``
+    (a dict).
     """
     if not rows:
         return None
@@ -119,6 +180,7 @@ def write_rows(rows: list[dict]) -> str | None:
             "per_still": pd.array(per_still, dtype=pd.ArrowDtype(pa.large_binary())),
             "count": pd.array(column("count"), dtype="int32[pyarrow]"),
             "raw_file": pd.array([v or "" for v in column("raw_file")], dtype="string[pyarrow]"),
+            "raw_where": pd.array([v or "" for v in column("raw_where")], dtype="string[pyarrow]"),
             "raw_bytes": pd.array(column("raw_bytes"), dtype="int64[pyarrow]"),
             "machine": pd.array([machine] * len(rows), dtype="string[pyarrow]"),
             "libraries": pd.array(

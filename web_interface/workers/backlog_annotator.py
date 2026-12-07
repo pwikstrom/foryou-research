@@ -138,6 +138,7 @@ def run(
 
         def drift_check():
             from fyp.annotation.backends import get_backend
+            from fyp.annotation.extraction import annotation_pass
             from fyp.annotation.machine_annotation import platform_map_for
 
             annotator = get_backend(backend)
@@ -146,6 +147,8 @@ def run(
                 annotator.annotate_one,
                 platform_map_for(backlog_drift.drift_ids(drift_dir)),
                 workers=getattr(annotator, "max_workers", 1),
+                # The same videos' picture and sound vectors, when this machine makes them.
+                extract_one=annotation_pass.remake_vectors if annotation_pass.enabled() else None,
             )
 
     previous = backlog_drift.summaries(drift_dir) if drift_dir else []
