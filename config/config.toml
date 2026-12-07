@@ -170,6 +170,32 @@ with_audio = true
 
 
 ##########################################################################################
+# extraction — the contract's extracted fields, made in the annotation pass
+##########################################################################################
+# The [[extracted]] fields of the annotation contract (stills, soundtrack,
+# picture and sound vectors) are made from the same video file as the coded
+# fields, in the same annotation pass, and kept in the "extracted" storage
+# location. A video then counts as complete when both parts exist for their
+# current versions, so the backlog annotator fills in older videos too.
+# Off by default: a machine makes them only when enabled here.
+[extraction]
+enabled = false
+# The Python that runs the tools (fyp/annotation/extraction/engine.py), in a
+# process of its own. It needs numpy, Pillow, torch and transformers, and
+# ffmpeg on the PATH. "" = the Hub's own Python.
+python = ""
+# auto = the graphics processor when there is one (Apple or CUDA), else the CPU.
+device = "auto"
+# Where the tools' models are kept ("" = the Hugging Face default), and whether
+# to stay offline (the models must then be there already).
+hf_home = ""
+offline = false
+# A video that takes longer than this is given up, and the tools restarted.
+item_timeout_seconds = 300
+
+
+
+##########################################################################################
 # embedding
 ##########################################################################################
 # Embedding backends for the semantic space pipeline (select via Admin →

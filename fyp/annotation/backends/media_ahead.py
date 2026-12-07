@@ -97,6 +97,51 @@ def take(item_id: str, platform: str | None):
     return mine, _cleanup
 
 
+def fetch(item_id: str, platform: str | None):
+    """The video as a local file: fetched ahead, a local file, or downloaded now.
+
+    A video waiting in the ahead folder is taken from there; otherwise a local
+    media file is used where it is, and a video in the bucket is downloaded to
+    a temporary file. GCS media has no ``gcs_paths`` location entry (unlike data
+    and cache locations), so the blob is downloaded through the bucket handle.
+
+    Returns:
+        ``(path, cleanup)``. ``cleanup`` removes the file once it has been
+        read; it is None for a genuinely local file. ``(None, None)`` when the
+        video exists nowhere.
+    """
+    from fyp.core import media_paths
+
+    ahead, ahead_cleanup = take(item_id, platform)
+    if ahead is not None:
+        return ahead, ahead_cleanup
+
+    resolved = media_paths.resolve_media(item_id, platform=platform)
+    if resolved is None:
+        return None, None
+    if resolved["kind"] == "local":
+        return resolved["path"], None
+
+    bucket = get_config()["data_io"].get("bucket")
+    if bucket is None:
+        return None, None
+    fd, tmp = tempfile.mkstemp(prefix="fyp_media_", suffix=".mp4")
+    os.close(fd)
+    try:
+        bucket.blob(resolved["blob_name"]).download_to_filename(tmp)
+    except Exception as e:
+        logger.warning(f"media download failed for {resolved['blob_name']}: {e!r}")
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        return None, None
+
+    def _cleanup():
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+    return tmp, _cleanup
+
+
 class Prefetcher:
     """Fetches a list of videos ahead, in order, into a folder.
 

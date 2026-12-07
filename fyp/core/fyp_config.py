@@ -430,6 +430,8 @@ def initialize(verbose: bool = False, abs_project_root_path: str = None) -> dict
 
     # other paths
     cf["paths"]["recoded"] = os.path.join(cf["paths"]["local_data"], "recoded")
+    # extracted fields (fyp.annotation.extraction.store)
+    cf["paths"]["extracted"] = os.path.join(cf["paths"]["local_data"], "extracted")
     cf["paths"]["archive"] = os.path.join(cf["paths"]["local_data"], "archive")
     cf["paths"]["users"] = os.path.join(cf["paths"]["local_data"], "users")
     cf["paths"]["cache"] = os.path.join(cf["paths"]["local_data"], "cache")

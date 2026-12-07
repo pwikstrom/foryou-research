@@ -437,7 +437,19 @@ def call_machine_threads(
     cumulative_fail: int = 0,
     reporter=None,
     platform_by_id: dict[str, str] | None = None,
+    extraction=None,
+    code_ids=None,
 ):
+    """Annotate a batch of videos on a thread pool; returns ``(rows, raw_file)``.
+
+    Args:
+        extraction: The batch's extracted fields
+            (``extraction.annotation_pass.BatchExtraction``), or None. A video
+            that needs any is fetched once; the tools and the model read the
+            same file, at the same time.
+        code_ids: The videos whose coded fields are wanted; None = all. A video
+            outside it only gets its extracted fields and has no row here.
+    """
 
     if notebook_mode:
         verbose = True
@@ -445,7 +457,7 @@ def call_machine_threads(
     # Per-backend dispatch: Gemini keeps the historical path verbatim; another
     # backend (local model) runs its own annotate_one with its own worker
     # width (a resident local model is effectively sequential).
-    from fyp.annotation.backends import active_backend_name, get_backend
+    from fyp.annotation.backends import active_backend_name, get_backend, media_ahead
 
     backend_name = active_backend_name()
     backend = get_backend(backend_name) if backend_name != "gemini" else None
@@ -477,27 +489,44 @@ def call_machine_threads(
         if _is_gemini_api and idx < max_workers:
             time.sleep(3 + random() * max_workers / 2)
 
+        platform = (platform_by_id or {}).get(str(video))
+        code = code_ids is None or str(video) in code_ids
+        if extraction is not None and not dry_run and extraction.fields_for(video):
+            # One fetch for both parts: the tools work on the file while the
+            # model codes the video, and the file goes when both are done.
+            media_path, cleanup = media_ahead.fetch(str(video), platform)
+            try:
+                job = extraction.submit(video, platform, media_path)
+                rr = _code(video, platform, media_path) if code else None
+                job.result()
+            finally:
+                if cleanup is not None:
+                    cleanup()
+            return idx, rr
+        if not code:
+            return idx, None
+        return idx, _code(video, platform, None)
+
+    def _code(video, platform, media_path):
         if backend is not None:
             if dry_run:
                 time.sleep(1)
-                return idx, {
+                return {
                     "item_id": video,
                     "error": "dry run",
                     "finish_reason": "dry run",
                     "response": "dry run",
                 }
-            rr = backend.annotate_one(str(video), platform=(platform_by_id or {}).get(str(video)))
-            return idx, rr
+            if media_path and getattr(backend, "accepts_media_path", False):
+                return backend.annotate_one(str(video), platform=platform, media_path=media_path)
+            return backend.annotate_one(str(video), platform=platform)
 
-        t1 = _dt.datetime.now()
-        rr = call_machine(
+        return call_machine(
             video_id=video,
             dry_run=dry_run,
             verbose=verbose,
-            platform=(platform_by_id or {}).get(str(video)),
+            platform=platform,
         )
-
-        return idx, rr
 
     _effective_model = backend.effective_model_id() if backend is not None else _gcf()["model"]
     if verbose:
@@ -510,6 +539,8 @@ def call_machine_threads(
     def _annotation_ok(fut):
         try:
             _, rr = fut.result()
+            if rr is None:
+                return True  # extracted fields only: nothing was coded
             return (
                 bool(rr)
                 and bool(rr.get("response"))
@@ -631,6 +662,9 @@ def call_machine_threads(
     finally:
         # Don't wait for stuck worker threads — they'll be killed at process exit
         ex.shutdown(wait=False, cancel_futures=True)
+
+    # Videos that only had their extracted fields made have no coded row.
+    results_by_index = {i: r for i, r in results_by_index.items() if r is not None}
 
     if verbose:
         logger.info(f"Items processed: {len(results_by_index)}")

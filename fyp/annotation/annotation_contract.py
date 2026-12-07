@@ -831,6 +831,12 @@ def validate_contract(contract: dict) -> list[str]:
             if not isinstance(words, list) or not all(isinstance(w, str) for w in words):
                 errors.append(f"[recode.drop].{col}: must be a list of strings")
 
+    # Extracted fields: taken from the video file by a fixed tool, never part
+    # of the prompt (see fyp.annotation.extraction.spec).
+    from fyp.annotation.extraction import spec as extraction_spec
+
+    errors.extend(extraction_spec.validate(contract))
+
     return errors
 
 
@@ -1033,7 +1039,7 @@ def _sync_aot(doc, name: str, new_list: list, tk) -> None:
 
 
 # Canonical top-level order for a regenerated contract file.
-_TOP_LEVEL_ORDER = ("prompt", "recode", "enums", "section", "fields")
+_TOP_LEVEL_ORDER = ("prompt", "recode", "enums", "section", "fields", "extracted")
 
 # Short header comments injected above each part of a regenerated file (the
 # full documentation lives in config/annotation_contract_help.toml).
@@ -1043,6 +1049,7 @@ _FRESH_COMMENTS = {
     "enums": "Named closed value sets (bare list, or value -> description table).",
     "section": "Prompt sections (order = document order).",
     "fields": "The Gemini output fields, in prompt/schema order.",
+    "extracted": "Fields taken from the video file by a fixed tool (never in the prompt).",
 }
 
 
@@ -1108,7 +1115,7 @@ def serialize_contract(contract: dict, base_text: str | None = None) -> str:
             doc = tk.parse(base_text)
             for name in ("prompt", "recode", "enums"):
                 _sync_table(doc, name, contract.get(name), tk)
-            for name in ("section", "fields"):
+            for name in ("section", "fields", "extracted"):
                 _sync_aot(doc, name, contract.get(name, []), tk)
             known = set(_TOP_LEVEL_ORDER)
             for key in list(doc.keys()):

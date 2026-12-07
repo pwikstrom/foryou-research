@@ -160,6 +160,7 @@ class QwenLocalBackend(AnnotationBackend):
     max_workers = 1
     supports_batch_mode = False
     cloud_run_capable = False
+    accepts_media_path = True
 
     _model = None
     _processor = None
@@ -293,6 +294,7 @@ class QwenLocalBackend(AnnotationBackend):
         gen_overrides: dict | None = None,
         prompt_text: str | None = None,
         response_schema=None,
+        media_path: str | None = None,
     ) -> dict:
         """Annotate one item; returns the production raw-row dict.
 
@@ -306,6 +308,9 @@ class QwenLocalBackend(AnnotationBackend):
                 addendum is appended either way. None = active prompt.
             response_schema: Optional portable JSON schema dict matching
                 ``prompt_text``. None = the active contract's schema.
+            media_path: The video as a local file the annotation pass has
+                already fetched (it also feeds the extraction tools); the
+                caller removes it. None = fetch it here.
 
         Returns:
             The raw-row dict (failures in-band, DNF finish_reasons).
@@ -321,6 +326,7 @@ class QwenLocalBackend(AnnotationBackend):
                     "gen_overrides": gen_overrides,
                     "prompt_text": prompt_text,
                     "response_schema": response_schema,
+                    "media_path": media_path,
                 }
             )
             if row is not None:
@@ -379,7 +385,10 @@ class QwenLocalBackend(AnnotationBackend):
         work_dir = tempfile.mkdtemp(prefix="qwen_local_")
         local_video, cleanup_video = None, None
         try:
-            local_video, cleanup_video = _fetch_media(item_id, platform)
+            if media_path:
+                local_video, cleanup_video = media_path, None
+            else:
+                local_video, cleanup_video = _fetch_media(item_id, platform)
             if local_video is None:
                 row["error"] = f"media not found for {platform or '?'}/{item_id}"
                 row["finish_reason"] = "DNF - media not found"
@@ -457,51 +466,13 @@ def _default_platform() -> str:
 
 
 def _fetch_media(item_id: str, platform: str | None):
-    """Resolve the item's media to a local file path.
-
-    GCS media lives under ``data_io.gcs_media_prefix`` and has NO
-    ``gcs_paths`` location entry (unlike data/cache locations), so the blob
-    is downloaded directly via the bucket handle — the same access pattern
-    as the viewer's streaming reader.
-
-    A video already fetched ahead (``media_ahead``) is taken from that folder
-    instead of being downloaded again.
+    """The item's video as a local file (see ``media_ahead.fetch``).
 
     Returns:
-        ``(path, cleanup)`` — ``cleanup`` removes the temp copy when the
-        object was fetched from GCS (``None`` for genuinely local files);
-        ``(None, None)`` when the media does not exist anywhere.
+        ``(path, cleanup)``, or ``(None, None)`` when the media does not exist
+        anywhere.
     """
-    from fyp.core import media_paths
-
-    ahead, ahead_cleanup = media_ahead.take(item_id, platform)
-    if ahead is not None:
-        return ahead, ahead_cleanup
-
-    resolved = media_paths.resolve_media(item_id, platform=platform)
-    if resolved is None:
-        return None, None
-    if resolved["kind"] == "local":
-        return resolved["path"], None
-
-    bucket = get_config()["data_io"].get("bucket")
-    if bucket is None:
-        return None, None
-    fd, tmp = tempfile.mkstemp(prefix="fyp_media_", suffix=".mp4")
-    os.close(fd)
-    try:
-        bucket.blob(resolved["blob_name"]).download_to_filename(tmp)
-    except Exception as e:
-        logger.warning(f"media download failed for {resolved['blob_name']}: {e!r}")
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-        return None, None
-
-    def _cleanup():
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-
-    return tmp, _cleanup
+    return media_ahead.fetch(item_id, platform)
 
 
 def _probe_duration(path: str) -> float | None:

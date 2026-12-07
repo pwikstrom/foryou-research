@@ -135,14 +135,22 @@ def annotate_from_video_id_list(
     cumulative_fail: int = 0,
     reporter=None,
     platform_by_id: dict[str, str] | None = None,
+    code_ids=None,
 ):
+    """Annotate a list of videos and refine the results; returns ``(ok_ids, fail_ids)``.
 
+    Makes, in the same pass, the extracted fields each video still needs when
+    this machine makes them (``[extraction] enabled``; see
+    :mod:`fyp.annotation.extraction.annotation_pass`).
+
+    Args:
+        code_ids: The videos whose coded fields are wanted (None = all). The
+            others only get their extracted fields; they are returned among
+            ``ok_ids`` once that has been tried, as their outcome is kept with
+            the extracted fields, apart from the coded ones.
+    """
     if notebook_mode:
         verbose = True
-    """
-    This function takes a list of video IDs and calls the machine to annotate them.
-    It also performs the necessary post processing of the raw outputs from the machine.
-    """
 
     gemini_calls.initialize_machine()
 
@@ -166,26 +174,46 @@ def annotate_from_video_id_list(
 
         logger.info("Annotating videos...")
 
-        raw_outputs_from_machine, raw_json_fn = gemini_calls.call_machine_threads(
-            interesting_videos=fine_list,
-            max_workers=max_workers,
-            verbose=verbose,
-            notebook_mode=notebook_mode,
-            dry_run=dry_run,
-            batch_label=batch_label,
-            cumulative_done=cumulative_done,
-            cumulative_total=cumulative_total,
-            cumulative_ok=cumulative_ok,
-            cumulative_fail=cumulative_fail,
-            reporter=reporter,
-            platform_by_id=platform_by_id,
-        )
+        from fyp.annotation.extraction.annotation_pass import BatchExtraction
+
+        code_set = None if code_ids is None else {str(i) for i in code_ids}
+        extraction = None if dry_run else BatchExtraction.plan(fine_list)
+        try:
+            raw_outputs_from_machine, raw_json_fn = gemini_calls.call_machine_threads(
+                interesting_videos=fine_list,
+                max_workers=max_workers,
+                verbose=verbose,
+                notebook_mode=notebook_mode,
+                dry_run=dry_run,
+                batch_label=batch_label,
+                cumulative_done=cumulative_done,
+                cumulative_total=cumulative_total,
+                cumulative_ok=cumulative_ok,
+                cumulative_fail=cumulative_fail,
+                reporter=reporter,
+                platform_by_id=platform_by_id,
+                extraction=extraction,
+                code_ids=code_set,
+            )
+        finally:
+            if extraction is not None:
+                extraction.finish()
 
         logger.info("...video annotation completed.")
 
         if dry_run:
             logger.info("Since this is a dry run I'm skipping the refinement step.")
             return [], []
+
+        # Videos that needed only their extracted fields: done once tried.
+        extracted_only = []
+        if code_set is not None:
+            tried = extraction.done if extraction is not None else set()
+            extracted_only = [
+                str(v) for v in fine_list if str(v) not in code_set and str(v) in tried
+            ]
+        if not raw_outputs_from_machine:
+            return extracted_only, []
 
         if refine_after_annotation:
             refined_df = annotation_refinement.refine_one_raw_annotation_batch(
@@ -200,7 +228,7 @@ def annotate_from_video_id_list(
             # items succeeded, so return empty lists — the caller will leave
             # the queue untouched and the items will be retried next run.
             if refined_df is None or refined_df.empty:
-                return [], []
+                return extracted_only, []
 
             if {"item_id", "annotated_ok", "annotated_fail"}.issubset(refined_df.columns):
                 ok_ids = (
@@ -215,11 +243,11 @@ def annotate_from_video_id_list(
                     .astype(str)
                     .tolist()
                 )
-                return ok_ids, fail_ids
+                return ok_ids + extracted_only, fail_ids
 
-            return [], []
+            return extracted_only, []
 
-        return [], []
+        return extracted_only, []
 
     else:
         if verbose:

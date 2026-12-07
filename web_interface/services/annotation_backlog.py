@@ -142,7 +142,10 @@ def eligible_ids(item_ids=None, retry_ids=()) -> list[str]:
 
     Returns:
         The eligible ids (scraped, media downloaded, not annotated, and not
-        failed unless listed in ``retry_ids``).
+        failed unless listed in ``retry_ids``). When this machine makes the
+        contract's extracted fields, a video counts as annotated only when it
+        also has those at their current versions, so annotated videos that
+        lack them are eligible too.
     """
     from web_interface.services import collection_enrichment as ce
 
@@ -158,7 +161,62 @@ def eligible_ids(item_ids=None, retry_ids=()) -> list[str]:
     # dataset yet: done ones are never listed again, failed ones only on a retry.
     done = done_ids()
     keep -= done["ok"] | (done["fail"] - set(again))
+    keep |= _missing_extracted_fields(candidates, status)
     return [i for i in candidates if i in keep]
+
+
+def _missing_extracted_fields(candidates, status) -> set[str]:
+    """Annotatable videos that lack extracted fields (when this machine makes them).
+
+    Only videos that can be annotated at all (scraped, media downloaded) count;
+    whether their coded part is done does not matter here.
+    """
+    from fyp.annotation.extraction import annotation_pass, spec, store
+
+    if not candidates or not annotation_pass.enabled():
+        return set()
+    try:
+        fields = spec.extracted_fields()
+    except Exception as exc:
+        logger.warning(f"[BACKLOG] extracted fields left out: {exc}")
+        return set()
+    if not fields:
+        return set()
+
+    def _flag(name: str) -> set[str]:
+        if name not in status.columns:
+            return set()
+        col = status[name].fillna(False).astype(bool)
+        return set(col.index[col.to_numpy()].astype(str))
+
+    usable = set(candidates) & _flag("scraped_ok")
+    if "video_downloaded" in status.columns:
+        usable &= _flag("video_downloaded")
+    return set(store.needs(sorted(usable), fields))
+
+
+def needing_coding(item_ids) -> set[str]:
+    """Of these videos, the ones whose coded fields are still wanted.
+
+    A video's coding is settled once enrichment status shows it annotated or
+    failed, or a worker has finished or failed it; a failure is unsettled again
+    when the video is listed for a retry. The other videos in a claim are there
+    only for their extracted fields.
+    """
+    from web_interface.services import collection_enrichment as ce
+
+    ids = [str(i) for i in item_ids]
+    retry = {str(i) for i in load_backlog()["retry"]}
+    done = done_ids()
+    settled = set(done["ok"]) | (set(done["fail"]) - retry)
+    status = ce.load_status(ids)
+    if status is not None:
+        for name, retried in (("annotated_ok", False), ("annotated_fail", True)):
+            if name in status.columns:
+                flag = status[name].fillna(False).astype(bool)
+                hit = set(flag.index[flag.to_numpy()].astype(str))
+                settled |= hit - retry if retried else hit
+    return {i for i in ids if i not in settled}
 
 
 def done_ids() -> dict:

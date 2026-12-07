@@ -46,12 +46,16 @@ class AnnotationBackend(ABC):
         supports_batch_mode: Whether the Gemini-Batch-API style path applies.
         cloud_run_capable: Whether the backend can run on Cloud Run (a local
             model cannot — it needs the host machine).
+        accepts_media_path: Whether ``annotate_one`` takes ``media_path``, a
+            video file the annotation pass has already fetched (so a video
+            whose extracted fields are made in the same pass is fetched once).
     """
 
     name: str = ""
     max_workers: int = 1
     supports_batch_mode: bool = False
     cloud_run_capable: bool = True
+    accepts_media_path: bool = False
 
     _registry: dict = {}
 

@@ -115,13 +115,23 @@ def run(
 
         def annotate(ids):
             platforms = platform_map_for(ids)
+            # A video already coded is in the claim only for its extracted fields.
+            code_ids = backlog.needing_coding(ids)
             if not media_ahead_dir:
                 return annotate_from_video_id_list(
-                    fine_list=ids, verbose=False, dry_run=False, platform_by_id=platforms
+                    fine_list=ids,
+                    verbose=False,
+                    dry_run=False,
+                    platform_by_id=platforms,
+                    code_ids=code_ids,
                 )
             with media_ahead.Prefetcher(ids, platforms, media_ahead_dir):
                 return annotate_from_video_id_list(
-                    fine_list=ids, verbose=False, dry_run=False, platform_by_id=platforms
+                    fine_list=ids,
+                    verbose=False,
+                    dry_run=False,
+                    platform_by_id=platforms,
+                    code_ids=code_ids,
                 )
 
     if drift_check is None and drift_dir:

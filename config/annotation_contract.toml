@@ -281,3 +281,48 @@ scale = "text"
 display_name = "Call to action"
 desc = "The action the video encourages the viewer to take, or '-' if none."
 description = "What the video asks viewers to do, in a few words, e.g. 'follow for part 2'; none when it asks for nothing."
+
+# ---------------------------------------------------------------------------
+# Extracted fields. The [[fields]] above are CODED: the annotating model
+# answers them, and they make its prompt and answer format (and so the
+# annotation version). The fields below are EXTRACTED: taken from the video
+# file by a fixed tool with fixed settings, in the same annotation pass. The
+# model never sees them, so they never change the annotation version. Each has
+# its own extraction version, made from its tool and settings (not `desc`) and
+# from the field it is made from. A machine makes them only when its config
+# says so ([extraction] in config/config.toml).
+#
+#   name  — the field's name (not shared with a coded field)
+#   tool  — stills | soundtrack | siglip2 | clap
+#   from  — the extracted field it is made from (siglip2 reads the stills)
+#   desc  — what it is, for people; never part of the version
+#   any other key — a setting of the tool; part of the version
+[[extracted]]
+name = "stills"
+tool = "stills"
+count = 8
+height = 512
+jpeg_quality = 4
+desc = "Eight stills spread evenly over the video, at 1/16, 3/16, ... of its length, kept as JPEG."
+
+[[extracted]]
+name = "soundtrack"
+tool = "soundtrack"
+bitrate_kbps = 32
+desc = "The soundtrack in mono, compressed with Opus. None when the video has no sound."
+
+[[extracted]]
+name = "picture_vector"
+tool = "siglip2"
+from = "stills"
+model = "google/siglip2-base-patch16-224"
+desc = "A picture vector (SigLIP 2) for each still, and the video's: their average, at length 1."
+
+[[extracted]]
+name = "sound_vector"
+tool = "clap"
+model = "laion/larger_clap_music_and_speech"
+sample_rate = 48000
+window_seconds = 10
+max_seconds = 180
+desc = "The video's sound vector (CLAP): the average, at length 1, of the vectors of its 10-second stretches in the first 3 minutes. None when the video has no sound."

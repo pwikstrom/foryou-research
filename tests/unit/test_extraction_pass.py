@@ -1,0 +1,412 @@
+"""Extracted fields in the annotation pass: the store, the batch, the shared file, the tool process.
+
+The tools themselves (torch and the models) are not run here: a stand-in
+engine answers in their place. The real tools are checked against the vectors
+of the December 2026 tests by hand (see the extraction engine's docstring).
+"""
+
+import json
+import os
+import shutil
+import sys
+import textwrap
+import threading
+
+import numpy as np
+import pytest
+
+from fyp.annotation import gemini_calls
+from fyp.annotation.backends import media_ahead
+from fyp.annotation.extraction import annotation_pass, engine, runner, spec, store
+from fyp.core.fyp_config import get_config
+
+FIELDS = [
+    {"name": "stills", "tool": "stills", "count": 2, "height": 64, "jpeg_quality": 4},
+    {"name": "soundtrack", "tool": "soundtrack", "bitrate_kbps": 32},
+    {"name": "picture_vector", "tool": "siglip2", "from": "stills", "model": "m/siglip"},
+    {
+        "name": "sound_vector",
+        "tool": "clap",
+        "model": "m/clap",
+        "sample_rate": 48000,
+        "window_seconds": 10,
+        "max_seconds": 180,
+    },
+]
+
+
+@pytest.fixture
+def fields():
+    contract = {"fields": [{"name": "video_story"}], spec.SECTION: [dict(f) for f in FIELDS]}
+    return spec.extracted_fields(contract)
+
+
+@pytest.fixture
+def extracted_dir(tmp_path, monkeypatch):
+    folder = tmp_path / "extracted"
+    folder.mkdir()
+    monkeypatch.setitem(get_config()["paths"], "extracted", str(folder))
+    store._INDEX_CACHE.clear()
+    yield folder
+    store._INDEX_CACHE.clear()
+
+
+class FakeEngine:
+    """Answers like the tool process, without the models."""
+
+    def __init__(self, fail_fields=(), raise_error=None):
+        self.hello = {"hello": 1, "libraries": {"torch": "test"}}
+        self.calls = []
+        self.fail_fields = set(fail_fields)
+        self.raise_error = raise_error
+        self.restarts = 0
+
+    def run(self, video, work_dir, fields):
+        self.calls.append((video, [f["name"] for f in fields]))
+        if self.raise_error is not None:
+            raise self.raise_error
+        made = {}
+        for field in fields:
+            name = field["name"]
+            if name in self.fail_fields:
+                made[name] = {"ok": False, "error": "broken on purpose", "seconds": 0.0}
+                continue
+            if field["tool"] == "stills":
+                files = []
+                for k in (1, 2):
+                    path = os.path.join(work_dir, f"{k}.jpg")
+                    with open(path, "wb") as handle:
+                        handle.write(b"jpeg" * k)
+                    files.append(path)
+                made[name] = {"ok": True, "files": files, "count": 2, "seconds": 0.1}
+            elif field["tool"] == "soundtrack":
+                path = os.path.join(work_dir, "s.ogg")
+                with open(path, "wb") as handle:
+                    handle.write(b"ogg")
+                made[name] = {"ok": True, "has_sound": True, "file": path, "seconds": 0.1}
+            elif field["tool"] == "siglip2":
+                each = np.eye(2, 4, dtype=np.float32)
+                made[name] = {
+                    "ok": True,
+                    "vector": engine.encode_vector(each.mean(0)),
+                    "per_still": engine.encode_vector(each),
+                    "dim": 4,
+                    "count": 2,
+                    "seconds": 0.1,
+                }
+            else:
+                made[name] = {
+                    "ok": True,
+                    "has_sound": True,
+                    "vector": engine.encode_vector(np.ones(3, dtype=np.float32)),
+                    "dim": 3,
+                    "windows": 2,
+                    "seconds": 0.1,
+                }
+        return {"duration": 12.0, "has_audio": True, "fields": made}
+
+
+def _batch(fields, needs, eng):
+    return annotation_pass.BatchExtraction(fields, needs, eng)
+
+
+def test_a_batch_stores_rows_and_raw_material(fields, extracted_dir, tmp_path):
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"mp4")
+    names = [f["name"] for f in fields]
+    batch = _batch(fields, {"111": names}, FakeEngine())
+    batch.submit("111", "tiktok", str(video)).result()
+    summary = batch.finish()
+    assert summary["videos"] == 1 and summary["fields_made"] == 4 and summary["fields_failed"] == 0
+
+    assert store.needs(["111", "222"], fields) == {"222": names}
+    ids, matrix = store.load_vectors("picture_vector", fields[2]["version"])
+    assert ids == ["111"] and matrix.shape == (1, 4)
+    np.testing.assert_allclose(matrix[0], [0.5, 0.5, 0, 0], atol=1e-3)
+
+    stills = store.raw_name("stills", "111", "tiktok", fields[0]["version"], "zip")
+    assert (extracted_dir / stills).exists()
+    import io
+    import zipfile
+
+    with zipfile.ZipFile(io.BytesIO(store.load_raw(stills))) as archive:
+        assert sorted(archive.namelist()) == ["1.jpg", "2.jpg"]
+    sound = store.raw_name("soundtrack", "111", "tiktok", fields[1]["version"], "ogg")
+    assert store.load_raw(sound) == b"ogg"
+
+
+def test_only_needed_fields_are_kept_but_sources_are_made(fields, extracted_dir, tmp_path):
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"mp4")
+    eng = FakeEngine()
+    batch = _batch(fields, {"111": ["picture_vector"]}, eng)
+    batch.submit("111", None, str(video)).result()
+    batch.finish()
+    assert eng.calls[0][1] == ["stills", "picture_vector"]
+    assert [r["field"] for r in batch.rows] == ["picture_vector"]
+
+
+def test_a_failed_field_is_recorded_and_not_needed_again(fields, extracted_dir, tmp_path):
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"mp4")
+    batch = _batch(fields, {"111": [f["name"] for f in fields]}, FakeEngine({"sound_vector"}))
+    batch.submit("111", None, str(video)).result()
+    assert batch.finish()["fields_failed"] == 1
+    assert store.needs(["111"], fields) == {}
+    assert store.needs(["111"], fields, retry_failed=True) == {"111": ["sound_vector"]}
+
+
+def test_missing_media_and_tool_failures_become_failed_rows(fields, extracted_dir):
+    batch = _batch(fields, {"1": ["stills"], "2": ["stills"]}, FakeEngine())
+    batch.submit("1", None, None).result()
+    batch.engine = FakeEngine(raise_error=runner.EngineError("crashed"))
+    batch.submit("2", None, "/nowhere.mp4").result()
+    batch.finish()
+    errors = {r["item_id"]: r["error"] for r in batch.rows}
+    assert errors["1"] == "media not found"
+    assert "the tools failed: crashed" in errors["2"]
+    assert all(not r["ok"] for r in batch.rows)
+
+
+def test_plan_is_none_when_extraction_is_off(monkeypatch):
+    monkeypatch.setitem(get_config(), "extraction", {"enabled": False})
+    assert annotation_pass.BatchExtraction.plan(["1"]) is None
+
+
+def test_plan_is_none_when_the_tools_cannot_run(monkeypatch, extracted_dir, fields):
+    monkeypatch.setitem(get_config(), "extraction", {"enabled": True})
+    monkeypatch.setattr(spec, "extracted_fields", lambda contract=None: fields)
+
+    class Broken:
+        def ensure_started(self):
+            raise runner.EngineUnavailable("torch missing")
+
+    monkeypatch.setattr(runner, "get_engine", lambda: Broken())
+    assert annotation_pass.BatchExtraction.plan(["1"]) is None
+
+
+class _Backend:
+    """A local backend that records the file it was given."""
+
+    name = "fake_local"
+    max_workers = 2
+    accepts_media_path = True
+
+    def __init__(self):
+        self.seen = []
+
+    def effective_model_id(self):
+        return "fake"
+
+    def annotate_one(self, item_id, platform=None, media_path=None):
+        self.seen.append((item_id, media_path, os.path.exists(media_path or "")))
+        return {
+            "item_id": item_id,
+            "response": json.dumps({"video_story": "x"}),
+            "finish_reason": "STOP",
+            "error": "",
+        }
+
+
+def test_the_pass_fetches_once_and_removes_the_file_after_both(monkeypatch, tmp_path):
+    backend = _Backend()
+    monkeypatch.setattr("fyp.annotation.backends.active_backend_name", lambda: "fake_local")
+    monkeypatch.setattr("fyp.annotation.backends.get_backend", lambda name: backend)
+    monkeypatch.setattr(
+        gemini_calls.annotation_versioning, "ensure_active_version_registered", lambda: None
+    )
+    monkeypatch.setattr(gemini_calls.data_io, "save_json", lambda **kw: None)
+    fetched = []
+
+    def fake_fetch(item_id, platform):
+        path = tmp_path / f"{item_id}.mp4"
+        path.write_bytes(b"mp4")
+        fetched.append(item_id)
+        return str(path), lambda: path.unlink()
+
+    monkeypatch.setattr(media_ahead, "fetch", fake_fetch)
+
+    class Extraction:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.seen = []
+
+        def fields_for(self, item_id):
+            return ["stills"] if item_id in ("a", "c") else []
+
+        def submit(self, item_id, platform, path):
+            from concurrent.futures import Future
+
+            with self.lock:
+                self.seen.append((item_id, path, os.path.exists(path)))
+            done = Future()
+            done.set_result(None)
+            return done
+
+    extraction = Extraction()
+    rows, _ = gemini_calls.call_machine_threads(
+        interesting_videos=["a", "b", "c"],
+        extraction=extraction,
+        code_ids={"a", "b"},
+    )
+    # a: both parts from one fetched file; b: coded only (fetches its own
+    # file); c: extracted only, no coded row.
+    assert sorted(fetched) == ["a", "c"]
+    assert sorted(r["item_id"] for r in rows.values()) == ["a", "b"]
+    by_id = {s[0]: s for s in backend.seen}
+    assert by_id["a"][1] == str(tmp_path / "a.mp4") and by_id["a"][2]
+    assert by_id["b"][1] is None
+    assert {s[0] for s in extraction.seen} == {"a", "c"}
+    assert not (tmp_path / "a.mp4").exists() and not (tmp_path / "c.mp4").exists()
+
+
+_FAKE_ENGINE = textwrap.dedent(
+    """
+    import json, os, sys, time
+    out = os.fdopen(os.dup(1), "w", buffering=1)
+    libs = {"numpy": "1", "torch": "2", "transformers": "3", "PIL": "4", "ffmpeg": "5"}
+    if os.environ.get("FAKE_MISSING"):
+        libs["torch"] = "missing (ImportError)"
+    out.write(json.dumps({"hello": 1, "pid": os.getpid(), "libraries": libs}) + "\\n")
+    for line in sys.stdin:
+        req = json.loads(line)
+        if req.get("stop"):
+            break
+        if req["video"] == "crash":
+            os._exit(3)
+        if req["video"] == "hang":
+            time.sleep(30)
+        if req["video"] == "bad":
+            out.write(json.dumps({"id": req["id"], "ok": False, "error": "no length"}) + "\\n")
+            continue
+        out.write(json.dumps({"id": req["id"], "ok": True, "result": {"fields": {}, "n": req["video"]}}) + "\\n")
+    """
+)
+
+
+@pytest.fixture
+def fake_engine_path(tmp_path, monkeypatch):
+    path = tmp_path / "fake_engine.py"
+    path.write_text(_FAKE_ENGINE)
+    monkeypatch.setattr(runner, "ENGINE_PATH", str(path))
+    return path
+
+
+def test_the_tool_process_restarts_after_a_crash_or_a_stuck_video(fake_engine_path, tmp_path):
+    eng = runner.Engine(python=sys.executable, item_timeout=2, log_path=str(tmp_path / "e.log"))
+    try:
+        assert eng.run("one", str(tmp_path), [])["n"] == "one"
+        with pytest.raises(runner.EngineError):
+            eng.run("crash", str(tmp_path), [])
+        assert eng.run("two", str(tmp_path), [])["n"] == "two"
+        with pytest.raises(runner.EngineError):
+            eng.run("hang", str(tmp_path), [])
+        assert eng.run("three", str(tmp_path), [])["n"] == "three"
+        assert eng.restarts == 0  # killed processes are replaced on the next request
+        with pytest.raises(ValueError, match="no length"):
+            eng.run("bad", str(tmp_path), [])
+        assert eng.run("four", str(tmp_path), [])["n"] == "four"
+    finally:
+        eng.stop()
+
+
+def test_missing_libraries_make_the_tools_unavailable(fake_engine_path, tmp_path):
+    eng = runner.Engine(
+        python=sys.executable, env={"FAKE_MISSING": "1"}, log_path=str(tmp_path / "e.log")
+    )
+    with pytest.raises(runner.EngineUnavailable, match="torch"):
+        eng.ensure_started()
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_engine_cuts_stills_and_soundtrack_from_a_real_video(tmp_path):
+    video = tmp_path / "v.mp4"
+    import subprocess
+
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=duration=4:size=160x120:rate=10",
+            "-f", "lavfi", "-i", "sine=duration=4", "-shortest", "-pix_fmt", "yuv420p", str(video),
+        ],
+        check=True,
+    )  # fmt: skip
+    info = engine.probe(str(video))
+    assert info["has_audio"] and info["has_video"] and 3.5 < info["duration"] < 4.5
+    files = engine.cut_stills(str(video), str(tmp_path / "st"), info["duration"], 4, 64, 4)
+    assert [os.path.basename(f) for f in files] == ["1.jpg", "2.jpg", "3.jpg", "4.jpg"]
+    engine.encode_soundtrack(str(video), str(tmp_path / "s.ogg"), 32)
+    assert (tmp_path / "s.ogg").stat().st_size > 100
+    samples = engine.decode_sound(str(video), 48000, 2)
+    assert abs(len(samples) - 96000) < 2000
+
+    fields = [
+        {
+            "name": "stills",
+            "tool": "stills",
+            "settings": {"count": 4, "height": 64, "jpeg_quality": 4},
+        },
+        {"name": "soundtrack", "tool": "soundtrack", "settings": {"bitrate_kbps": 32}},
+    ]
+    result = engine.run_item(str(video), str(tmp_path / "w"), fields, engine.Tools("cpu"))
+    assert result["fields"]["stills"]["count"] == 4
+    assert result["fields"]["soundtrack"]["has_sound"] is True
+
+
+def test_vectors_survive_the_trip_through_text():
+    values = np.arange(12, dtype=np.float32).reshape(3, 4) / 7
+    again = engine.decode_vector(engine.encode_vector(values), 4)
+    np.testing.assert_array_equal(again, values)
+
+
+def _status():
+    import pandas as pd
+
+    return pd.DataFrame(
+        {
+            "scraped_ok": [True, True, True, True, False],
+            "video_downloaded": [True, True, True, True, True],
+            "annotated_ok": [False, True, True, False, False],
+            "annotated_fail": [False, False, False, True, False],
+        },
+        index=pd.Index(["new", "coded", "coded_done", "gave_up", "unscraped"], name="item_id"),
+    )
+
+
+def test_backlog_lists_coded_videos_that_lack_extracted_fields(monkeypatch, fields):
+    from web_interface.services import annotation_backlog as backlog
+    from web_interface.services import collection_enrichment as ce
+
+    monkeypatch.setattr(ce, "load_status", lambda ids=None: _status())
+    monkeypatch.setattr(backlog, "done_ids", lambda: {"ok": set(), "fail": set()})
+    monkeypatch.setattr(spec, "extracted_fields", lambda contract=None: fields)
+    lacking = {
+        "new": ["stills"],
+        "coded": ["stills"],
+        "gave_up": ["stills"],
+        "unscraped": ["stills"],
+    }
+    monkeypatch.setattr(
+        store,
+        "needs",
+        lambda ids, f, retry_failed=False: {i: lacking[i] for i in ids if i in lacking},
+    )
+    candidates = ["new", "coded", "coded_done", "gave_up", "unscraped"]
+
+    monkeypatch.setattr(annotation_pass, "enabled", lambda: False)
+    assert backlog.eligible_ids(candidates) == ["new"]
+
+    monkeypatch.setattr(annotation_pass, "enabled", lambda: True)
+    assert backlog.eligible_ids(candidates) == ["new", "coded", "gave_up"]
+
+
+def test_only_unsettled_videos_are_coded_again(monkeypatch):
+    from web_interface.services import annotation_backlog as backlog
+    from web_interface.services import collection_enrichment as ce
+
+    monkeypatch.setattr(ce, "load_status", lambda ids=None: _status())
+    monkeypatch.setattr(backlog, "done_ids", lambda: {"ok": {"w_ok"}, "fail": {"w_fail"}})
+    monkeypatch.setattr(backlog, "load_backlog", lambda: {"retry": []})
+    ids = ["new", "coded", "gave_up", "w_ok", "w_fail"]
+    assert backlog.needing_coding(ids) == {"new"}
+    monkeypatch.setattr(backlog, "load_backlog", lambda: {"retry": ["gave_up", "w_fail"]})
+    assert backlog.needing_coding(ids) == {"new", "gave_up", "w_fail"}
