@@ -1,0 +1,10 @@
+# The extraction tools' own libraries (fyp/annotation/extraction/engine.py), kept
+# apart from the Hub's in a Python of their own ([extraction] python). The same
+# versions as the Mac's tools, so both make the same vectors. torch and
+# torchvision come from PyTorch's processor-only index (Dockerfile.extraction).
+transformers==5.25.1
+numpy==2.5.5
+pillow==13.0.0
+tokenizers==0.23.3
+safetensors==0.8.0
+huggingface_hub==2.5.0

@@ -1,0 +1,11 @@
+# Settings of the cloud extraction job's image only: Dockerfile.extraction copies
+# this file to config/config.local.toml (web_interface/workers/extraction_job.py).
+# The tools run in their own Python on the processors, with the models baked into
+# the image, and the stills and soundtrack are sent to the machine that keeps them.
+[extraction]
+enabled = true
+python = "/opt/tools/bin/python"
+device = "cpu"
+hf_home = "/models"
+offline = true
+send_raw = true

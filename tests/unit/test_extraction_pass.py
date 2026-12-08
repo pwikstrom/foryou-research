@@ -586,3 +586,147 @@ def test_only_unsettled_videos_are_coded_again(monkeypatch):
     assert backlog.needing_coding(ids) == {"new"}
     monkeypatch.setattr(backlog, "load_backlog", lambda: {"retry": ["gave_up", "w_fail"]})
     assert backlog.needing_coding(ids) == {"new", "gave_up", "w_fail"}
+
+
+# -- sent raw material (the cloud extraction job sends it; the Mac collects it) ---------------
+
+
+def test_sending_wins_over_a_raw_folder(monkeypatch, tmp_path):
+    monkeypatch.setitem(get_config(), "extraction", {"send_raw": True, "raw_folder": str(tmp_path)})
+    assert store.raw_place() == ("sent", None)
+    monkeypatch.setitem(get_config(), "extraction", {"send_raw": True, "keep_raw": False})
+    assert store.raw_place() == ("", None)
+
+
+def test_sent_raw_material_waits_until_the_keeping_machine_collects_it(
+    fields, extracted_dir, tmp_path, monkeypatch
+):
+    # The sending machine: rows say "sent", the files wait under sent/.
+    monkeypatch.setitem(get_config(), "extraction", {"send_raw": True})
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"mp4")
+    batch = _batch(fields, {"111": [f["name"] for f in fields]}, FakeEngine())
+    batch.submit("111", "tiktok", str(video)).result()
+    assert batch.finish()["fields_made"] == 4
+    rows = _stored_rows()
+    stills = store.raw_name("stills", "111", "tiktok", fields[0]["version"], "zip")
+    sound = store.raw_name("soundtrack", "111", "tiktok", fields[1]["version"], "ogg")
+    assert rows.loc["stills", "raw_where"] == "sent" and rows.loc["stills", "raw_file"] == stills
+    assert rows.loc["soundtrack", "raw_where"] == "sent"
+    assert (extracted_dir / store.SENT_FOLDER / stills).exists()
+    assert not (extracted_dir / stills).exists()
+    assert store.load_raw(sound, "sent") == b"ogg"  # read from where it waits
+
+    # A machine that does not collect leaves them alone.
+    disk = tmp_path / "raw_disk"
+    monkeypatch.setitem(get_config(), "extraction", {"raw_folder": str(disk)})
+    assert store.collect_sent()["moved"] == 0
+    assert (extracted_dir / store.SENT_FOLDER / stills).exists()
+
+    # The keeping machine collects them into its raw folder, one call at a time.
+    monkeypatch.setitem(get_config(), "extraction", {"raw_folder": str(disk), "collect_sent": True})
+    first = store.collect_sent(limit=1)
+    assert first["moved"] == 1 and first["more"] is True
+    rest = store.collect_sent()
+    assert rest["moved"] == 1 and rest["failed"] == 0 and rest["more"] is False
+    assert (disk / stills).exists() and (disk / sound).read_bytes() == b"ogg"
+    assert not list((extracted_dir / store.SENT_FOLDER).rglob("*.*"))
+    assert not list(disk.rglob("*.part"))
+    assert store.load_raw(sound, "sent") == b"ogg"  # now read from the raw folder
+    assert store.collect_sent()["moved"] == 0
+
+
+# -- the cloud extraction job ----------------------------------------------------------------
+
+
+def test_the_job_splits_the_videos_into_shares_that_never_overlap():
+    from web_interface.workers import extraction_job
+
+    ids = [str(n) for n in range(1000)]
+    shares = [extraction_job.share(ids, k, 7) for k in range(7)]
+    assert sorted(i for s in shares for i in s) == sorted(ids)
+    assert all(len(s) > 100 for s in shares)  # roughly even
+    assert extraction_job.share(ids, 3, 7) == shares[3]  # the same split every time
+    assert extraction_job.share(ids, 0, 1) == ids
+
+
+@pytest.fixture
+def job_setup(fields, extracted_dir, tmp_path, monkeypatch):
+    """The job with the stand-in tools, sending its raw material."""
+    monkeypatch.setitem(get_config(), "extraction", {"enabled": True, "send_raw": True})
+    monkeypatch.setattr(spec, "extracted_fields", lambda contract=None: fields)
+    eng = FakeEngine()
+    eng.ensure_started = lambda: None
+    monkeypatch.setattr(runner, "get_engine", lambda: eng)
+    fetched, removed = [], []
+
+    def fetch(item_id, platform):
+        path = tmp_path / f"{item_id}.mp4"
+        path.write_bytes(b"mp4")
+        fetched.append((item_id, platform))
+        return str(path), lambda: removed.append(item_id)
+
+    return {"fetch": fetched, "removed": removed, "fetcher": fetch, "fields": fields}
+
+
+def test_the_job_makes_the_fields_and_stores_rows_every_chunk(job_setup):
+    from web_interface.workers import extraction_job
+
+    lines = []
+    out = extraction_job.run(
+        ["3", "2", "1"],
+        chunk=2,
+        log=lines.append,
+        fetch=job_setup["fetcher"],
+        platforms=lambda ids: dict.fromkeys(ids, "tiktok"),
+    )
+    assert out["videos"] == 3 and out["fields_made"] == 12 and out["files"] == 2
+    assert out["reason"] == "done"
+    assert [line["done"] for line in lines] == [2, 3]
+    assert job_setup["fetch"] == [("3", "tiktok"), ("2", "tiktok"), ("1", "tiktok")]
+    assert job_setup["removed"] == ["3", "2", "1"]  # every file removed after use
+    assert store.needs(["1", "2", "3"], job_setup["fields"]) == {}
+    assert extraction_job.work_list(["1", "2", "3", "4"]) == ["4"]
+
+
+def test_a_stopped_job_keeps_what_it_made_and_carries_on_next_time(job_setup):
+    from web_interface.workers import extraction_job
+
+    asked = {"stop": False}
+
+    def fetch(item_id, platform):
+        asked["stop"] = True  # stop asked while the first video is being made
+        return job_setup["fetcher"](item_id, platform)
+
+    out = extraction_job.run(
+        ["3", "2", "1"],
+        chunk=10,
+        stop_requested=lambda: asked["stop"],
+        fetch=fetch,
+        platforms=lambda ids: {},
+        log=lambda line: None,
+    )
+    assert out["reason"] == "stopped by request" and out["videos"] == 1
+    assert extraction_job.work_list(["1", "2", "3"]) == ["2", "1"]
+    out = extraction_job.run(
+        ["2", "1"], fetch=job_setup["fetcher"], platforms=lambda ids: {}, log=lambda line: None
+    )
+    assert out["videos"] == 2 and extraction_job.work_list(["1", "2", "3"]) == []
+
+
+def test_the_annotator_collects_until_nothing_is_waiting(monkeypatch):
+    from web_interface.workers import backlog_annotator
+
+    rounds = iter(
+        [
+            {"moved": 1000, "failed": 0, "bytes": 5, "more": True},
+            {"moved": 10, "failed": 1, "bytes": 1, "more": False},
+        ]
+    )
+    monkeypatch.setattr(store, "collect_sent", lambda: next(rounds))
+    lines = []
+    out = backlog_annotator.collect_until_empty(log=lines.append)
+    assert out == {"moved": 1010, "failed": 1, "bytes": 6} and len(lines) == 2
+
+    monkeypatch.setitem(get_config(), "extraction", {"collect_sent": True})  # no raw folder
+    assert backlog_annotator.start_collecting(lambda: True) is None

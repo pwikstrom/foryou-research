@@ -50,6 +50,8 @@ def extraction_cf() -> dict:
         "item_timeout_seconds": 300,
         "keep_raw": True,
         "raw_folder": "",
+        "send_raw": False,
+        "collect_sent": False,
     }
     return {**defaults, **stored}
 

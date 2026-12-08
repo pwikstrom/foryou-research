@@ -1,0 +1,67 @@
+# The cloud extraction job (web_interface/workers/extraction_job.py): the Hub's
+# code and dependencies (the base image from Dockerfile.base), plus the
+# extraction tools in a Python of their own, their two models, and ffmpeg at
+# the Mac's version, built from the same source file. The tools then make the
+# same vectors here as on the Mac: ffmpeg is what reads the picture and sound,
+# and a different version shifts the sound of short videos (decision 0031).
+#
+# Built by cloudbuild-extraction.yaml (see DEVELOPING.md "Extraction job").
+ARG BASE_IMAGE=foryou-hub-base:latest
+
+# Built on the base image itself, so ffmpeg links against the same system libraries it runs with.
+FROM ${BASE_IMAGE} AS ffmpeg
+ARG FFMPEG_VERSION=9.0.2
+ARG FFMPEG_SHA256=8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential nasm pkg-config curl \
+    xz-utils ca-certificates libdav1d-dev libopus-dev libvpx-dev libmp3lame-dev \
+    && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL -o /tmp/ffmpeg.tar.xz https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz \
+    && echo "${FFMPEG_SHA256}  /tmp/ffmpeg.tar.xz" | sha256sum -c - \
+    && tar -xJf /tmp/ffmpeg.tar.xz -C /tmp && cd /tmp/ffmpeg-${FFMPEG_VERSION} \
+    && ./configure --prefix=/opt/ffmpeg --enable-gpl --enable-version3 --enable-libdav1d \
+       --enable-libopus --enable-libvpx --enable-libmp3lame --disable-doc --disable-debug --disable-ffplay \
+    && make -j"$(nproc)" && make install
+
+FROM ${BASE_IMAGE}
+
+# The libraries it was built against come with the base image's own ffmpeg;
+# running it here fails the build if one is missing.
+COPY --from=ffmpeg /opt/ffmpeg/bin/ffmpeg /opt/ffmpeg/bin/ffprobe /opt/ffmpeg/bin/
+ENV PATH=/opt/ffmpeg/bin:$PATH
+RUN ffmpeg -version | head -1 && ffprobe -version | head -1
+
+# The tools' Python ([extraction] python in config/extraction_job.toml).
+COPY requirements-extraction.txt /tmp/requirements-extraction.txt
+RUN python -m venv /opt/tools \
+    && /opt/tools/bin/pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu \
+       torch==2.15.0 torchvision==0.29.2 \
+    && /opt/tools/bin/pip install --no-cache-dir -r /tmp/requirements-extraction.txt
+
+# The two models, at the revisions the Mac uses, loaded once to prove they work offline.
+ENV HF_HOME=/models
+ARG SIGLIP_REVISION=75de2d55ec2d0b4efc50b3e9ad70dba96a7b2fa2
+ARG CLAP_REVISION=195c3a3e68faebb3e2088b9a79e79b43ddbda76b
+RUN /opt/tools/bin/python -c "from huggingface_hub import snapshot_download as s; \
+s('google/siglip2-base-patch16-224', revision='${SIGLIP_REVISION}', allow_patterns=['*.json','*.safetensors','*.model']); \
+s('laion/larger_clap_music_and_speech', revision='${CLAP_REVISION}', allow_patterns=['*.json','*.bin','*.txt'])" \
+    && mkdir -p /models/hub/models--google--siglip2-base-patch16-224/refs \
+       /models/hub/models--laion--larger_clap_music_and_speech/refs \
+    && printf '%s' "${SIGLIP_REVISION}" > /models/hub/models--google--siglip2-base-patch16-224/refs/main \
+    && printf '%s' "${CLAP_REVISION}" > /models/hub/models--laion--larger_clap_music_and_speech/refs/main \
+    && HF_HUB_OFFLINE=1 /opt/tools/bin/python -c "from transformers import AutoModel, ClapModel; \
+AutoModel.from_pretrained('google/siglip2-base-patch16-224'); \
+ClapModel.from_pretrained('laion/larger_clap_music_and_speech'); print('models load offline')"
+ENV HF_HUB_OFFLINE=1
+
+WORKDIR /app
+ARG GIT_SHA=unknown
+ENV FYP_GIT_SHA=${GIT_SHA}
+# Rows are stamped with this machine name.
+ENV FYP_ANNOTATION_MACHINE=cloud
+COPY . .
+COPY config/extraction_job.toml config/config.local.toml
+RUN python -m compileall -q fyp web_interface
+
+# The job's command, so that a run's --args (count, or run --limit N) are its arguments.
+ENTRYPOINT ["python", "-m", "web_interface.workers.extraction_job"]
+CMD ["run"]

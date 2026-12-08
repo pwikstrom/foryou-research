@@ -25,6 +25,12 @@ The other commands inspect and steer the backlog from the same machine::
     ... backlog_annotator empty [--lane urgent]
     ... backlog_annotator pause | resume | retry-failed
     ... backlog_annotator drift [--init ids.txt | --now]
+    ... backlog_annotator collect
+
+On the machine that keeps the stills and soundtrack (``[extraction]
+collect_sent``), ``run`` also collects, in the background, the ones the cloud
+extraction job sent (``web_interface/workers/extraction_job.py``); ``collect``
+does it once, until none are waiting.
 
 ``run`` fetches each chunk's videos ahead of the model (``--no-media-ahead``
 turns that off) and, with ``--drift-dir``, runs the weekly drift check between
@@ -58,6 +64,67 @@ IDLE_WAIT_S = 120
 # killed loses at most one chunk, which returns to the backlog.
 DEFAULT_CHUNK = 200
 DEFAULT_MEDIA_AHEAD_DIR = os.path.join(tempfile.gettempdir(), "fyp_media_ahead")
+# Seconds between looks for sent stills and soundtrack when none were waiting.
+COLLECT_WAIT_S = 60
+
+
+def collect_until_empty(log=None, stop_requested=None) -> dict:
+    """Collect sent stills and soundtrack until none are waiting.
+
+    Returns:
+        ``{"moved", "failed", "bytes"}`` over all rounds.
+    """
+    from fyp.annotation.extraction import store
+
+    say = log or functools.partial(print)
+    stop_requested = stop_requested or (lambda: False)
+    totals = {"moved": 0, "failed": 0, "bytes": 0}
+    while not stop_requested():
+        got = store.collect_sent()
+        for key in totals:
+            totals[key] += got[key]
+        if got["moved"] or got["failed"]:
+            say(
+                f"Collected {got['moved']:,} sent file(s) ({got['bytes'] / 1e6:,.1f} MB)"
+                + (f"; {got['failed']:,} failed" if got["failed"] else "")
+                + "."
+            )
+        # Every file failing means something is wrong here: stop and try later.
+        if not got["more"] or not got["moved"]:
+            break
+    return totals
+
+
+def start_collecting(stop_requested, log=None, sleep=time.sleep):
+    """Collect sent stills and soundtrack in a background thread, if this machine does.
+
+    Returns:
+        The thread, or None when this machine does not collect
+        (``[extraction] collect_sent`` off, or no ``raw_folder``).
+    """
+    import threading
+
+    from fyp.annotation.extraction.runner import extraction_cf
+
+    cf = extraction_cf()
+    if not (cf.get("collect_sent") and str(cf.get("raw_folder") or "").strip()):
+        return None
+    say = log or functools.partial(print)
+
+    def _loop():
+        while not stop_requested():
+            try:
+                collect_until_empty(log=say, stop_requested=stop_requested)
+            except Exception as exc:
+                say(f"Collecting sent files failed, trying again later: {exc!r}")
+            for _ in range(COLLECT_WAIT_S):
+                if stop_requested():
+                    return
+                sleep(1)
+
+    thread = threading.Thread(target=_loop, name="collect-sent", daemon=True)
+    thread.start()
+    return thread
 
 
 def run(
@@ -391,6 +458,9 @@ def main(argv=None) -> int:
         "--init", metavar="IDS_FILE", help="Use these videos; the next run is the baseline"
     )
     action.add_argument("--now", action="store_true", help="Run at the next chunk boundary")
+    sub.add_parser(
+        "collect", help="Collect the stills and soundtrack the cloud sent, until none are waiting"
+    )
     args = parser.parse_args(argv)
 
     if args.command == "status":
@@ -443,6 +513,15 @@ def main(argv=None) -> int:
             due_at = backlog_drift.next_due(args.dir)
             if due_at:
                 print(f"Next run due {due_at.astimezone():%Y-%m-%d %H:%M}.")
+    elif args.command == "collect":
+        from fyp.annotation.extraction.runner import extraction_cf
+
+        cf = extraction_cf()
+        if not (cf.get("collect_sent") and str(cf.get("raw_folder") or "").strip()):
+            print("This machine does not collect: set [extraction] collect_sent and raw_folder.")
+            return 2
+        out = collect_until_empty()
+        print(f"Collected {out['moved']:,} file(s), {out['failed']:,} failed.")
     elif args.command == "retry-failed":
         only = _read_ids(args.file) if args.file else None
         print(f"{backlog.retry_failed(item_ids=only):,} failed video(s) listed again.")
@@ -469,13 +548,15 @@ def main(argv=None) -> int:
 
         signal.signal(signal.SIGINT, _ask_stop)
         signal.signal(signal.SIGTERM, _ask_stop)
+        log = daily_log(args.log_dir) if args.log_dir else None
+        start_collecting(lambda: stop["asked"], log=log)
         try:
             out = run(
                 chunk=args.chunk,
                 max_chunks=args.max_chunks,
                 stop_requested=lambda: stop["asked"],
                 wait_when_empty=not args.exit_when_empty,
-                log=daily_log(args.log_dir) if args.log_dir else None,
+                log=log,
                 media_ahead_dir=None if args.no_media_ahead else args.media_ahead_dir,
                 drift_dir=args.drift_dir,
             )

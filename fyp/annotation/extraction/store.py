@@ -13,11 +13,16 @@ ever added, never rewritten. In the ``extracted`` storage location:
   run without fetching the video again. ``xx`` is the id's last two
   characters, which keeps folders small on a local disk.
 
-The raw material stays on the disk of the machine that made it, never in the
-bucket (:func:`raw_place`): in ``[extraction] raw_folder`` when that is set,
-with the Hub's own data on a local install, and not at all when the Hub's data
-is in the bucket and no folder is set. Each row says where its raw file is
-(``raw_where``: ``disk`` = the raw folder of the machine in ``machine``,
+The raw material is kept on a machine's disk, never for good in the bucket
+(:func:`raw_place`): in ``[extraction] raw_folder`` when that is set, with the
+Hub's own data on a local install, and not at all when the Hub's data is in
+the bucket and no folder is set. A machine that makes fields but keeps no raw
+files itself (the cloud task, ``[extraction] send_raw``) sends them to the
+machine that does: they wait in the bucket under ``sent/`` until that machine
+(``[extraction] collect_sent``) moves them into its raw folder
+(:func:`collect_sent`). Each row says where its raw file is (``raw_where``:
+``disk`` = the raw folder of the machine in ``machine``, ``sent`` = the raw
+folder of the machine that collects, or ``sent/`` in the bucket until it has,
 ``data`` = the Hub's local data, empty = not kept).
 
 Readers take, per video, field and version, the newest row. A field a video
@@ -26,13 +31,16 @@ row counts as done unless failures are retried (failures are recorded and kept
 apart from the coded fields' failures).
 """
 
+import functools
 import io
 import json
 import os
+import shutil
 import socket
 import threading
 import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pandas as pd
@@ -47,6 +55,8 @@ LOCATION = "extracted"
 SHARD_PREFIX = "extracted__"
 SHARD_SUFFIX = ".parquet"
 RAW_FOLDER = "raw"
+# Where sent raw files wait in the "extracted" location until they are collected.
+SENT_FOLDER = "sent"
 _INDEX_COLUMNS = ["item_id", "field", "extraction_version", "ok", "created_at"]
 
 
@@ -75,8 +85,9 @@ def raw_place() -> tuple[str, str | None]:
     """Where this machine keeps the stills and soundtrack.
 
     Returns:
-        ``("disk", folder)`` when ``[extraction] raw_folder`` is set;
-        ``("data", None)`` with the Hub's own data when that is on this
+        ``("sent", None)`` when ``[extraction] send_raw`` is on (they go to the
+        machine that collects them); ``("disk", folder)`` when ``raw_folder``
+        is set; ``("data", None)`` with the Hub's own data when that is on this
         machine's disk; ``("", None)`` when they are not kept: ``keep_raw`` is
         off, or the Hub's data is in the bucket and no folder is set.
     """
@@ -86,6 +97,8 @@ def raw_place() -> tuple[str, str | None]:
     cf = extraction_cf()
     if not cf.get("keep_raw", True):
         return "", None
+    if cf.get("send_raw"):
+        return "sent", None
     folder = str(cf.get("raw_folder") or "").strip()
     if folder:
         return "disk", os.path.abspath(os.path.expanduser(folder))
@@ -109,6 +122,9 @@ def save_raw(name: str, data: bytes) -> tuple[str, int]:
             handle.write(data)
         os.replace(part, path)  # same folder, so never across file systems
         return where, len(data)
+    if where == "sent":
+        data_io.save_bytes(data=data, storage_location=LOCATION, filename=f"{SENT_FOLDER}/{name}")
+        return where, len(data)
     if where == "data":
         return where, int(data_io.save_bytes(data=data, storage_location=LOCATION, filename=name))
     return "", 0
@@ -120,18 +136,120 @@ def load_raw(name: str, where: str = "data") -> bytes | None:
     Args:
         name: The row's ``raw_file``.
         where: The row's ``raw_where``. A ``disk`` file is read from this
-            machine's raw folder, so only on the machine that made it.
+            machine's raw folder, so only on the machine that made it; a
+            ``sent`` file from the raw folder of the machine that collected
+            it, or from the bucket while it waits there.
     """
-    if where == "disk":
+    if where in ("disk", "sent"):
         _, folder = raw_place()
         path = os.path.join(folder, name) if folder else ""
-        if not path or not os.path.exists(path):
+        if path and os.path.exists(path):
+            with open(path, "rb") as handle:
+                return handle.read()
+        if where == "disk":
             return None
-        with open(path, "rb") as handle:
-            return handle.read()
+        name = f"{SENT_FOLDER}/{name}"
+        if not data_io.exists(storage_location=LOCATION, filename=name):
+            return None
+        return data_io.load_bytes(storage_location=LOCATION, filename=name)
     if where == "data":
         return data_io.load_bytes(storage_location=LOCATION, filename=name)
     return None
+
+
+def collect_sent(limit: int = 1000, workers: int = 8) -> dict:
+    """Move raw files other machines sent into this machine's raw folder.
+
+    For the machine that keeps the raw files (``[extraction] collect_sent``,
+    with ``raw_folder`` set). Each file is written beside its final place,
+    checked for its size, moved into place and only then removed from the
+    bucket, so a stop at any point loses nothing.
+
+    Args:
+        limit: At most this many files in one call.
+        workers: Files moved at once.
+
+    Returns:
+        ``{"moved", "failed", "bytes", "more"}``; ``more`` = the call stopped at
+        ``limit``, so there may be more waiting.
+    """
+    from fyp.annotation.extraction.runner import extraction_cf
+
+    cf = extraction_cf()
+    folder = str(cf.get("raw_folder") or "").strip()
+    if not cf.get("collect_sent") or not folder:
+        return {"moved": 0, "failed": 0, "bytes": 0, "more": False}
+    folder = os.path.abspath(os.path.expanduser(folder))
+    waiting = _sent_files(limit)
+
+    def _move(entry) -> int:
+        name, size, read, remove = entry
+        path = os.path.join(folder, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        part = f"{path}.part"
+        read(part)
+        got = os.path.getsize(part)
+        if size is not None and got != size:
+            os.unlink(part)
+            raise OSError(f"{name}: {got} bytes arrived, {size} sent")
+        os.replace(part, path)  # same folder, so never across file systems
+        remove()
+        return got
+
+    moved = failed = total = 0
+    with ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="collect") as pool:
+        for future in [pool.submit(_move, entry) for entry in waiting]:
+            try:
+                total += future.result()
+                moved += 1
+            except Exception as exc:
+                failed += 1
+                logger.warning(f"[extraction] a sent file could not be collected: {exc!r}")
+    return {"moved": moved, "failed": failed, "bytes": total, "more": len(waiting) >= limit}
+
+
+def _sent_files(limit: int) -> list[tuple]:
+    """Up to ``limit`` files waiting under ``sent/``: ``(name, size, read, remove)``.
+
+    ``name`` is the file's raw name (``raw/...``); ``read(path)`` writes it to a
+    local path and ``remove()`` deletes it from where it waits.
+    """
+    _, _, mode, prefix = data_io.resolve_paths(LOCATION, f"{SENT_FOLDER}/")
+    out = []
+    if mode == "gcs":
+        bucket = data_io.get_bucket()
+        for blob in bucket.list_blobs(prefix=prefix, max_results=limit):
+            name = blob.name[len(prefix) :]
+            if not name or name.endswith("/"):
+                continue
+            out.append(
+                (
+                    name,
+                    blob.size,
+                    blob.download_to_filename,
+                    # Only the copy that was listed: a newer one sent since is left.
+                    functools.partial(blob.delete, if_generation_match=blob.generation),
+                )
+            )
+        return out
+    from fyp.core.fyp_config import get_config
+
+    base = os.path.join(get_config()["paths"][LOCATION], SENT_FOLDER)
+    for root, _dirs, files in os.walk(base):
+        for file in sorted(files):
+            source = os.path.join(root, file)
+            name = os.path.relpath(source, base).replace(os.sep, "/")
+            out.append(
+                (
+                    name,
+                    os.path.getsize(source),
+                    functools.partial(shutil.copyfile, source),
+                    functools.partial(os.unlink, source),
+                )
+            )
+            if len(out) >= limit:
+                return out
+    return out
 
 
 def _f16(values) -> bytes | None:

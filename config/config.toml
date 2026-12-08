@@ -198,6 +198,12 @@ item_timeout_seconds = 300
 # bucket). keep_raw = false: never kept. The vectors are stored either way.
 keep_raw = true
 raw_folder = ""
+# A machine that keeps no raw files itself (the cloud task) sends them to the
+# one that does: send_raw = true puts them in the bucket's extracted/sent/
+# folder, and the machine with collect_sent = true (and a raw_folder) moves
+# them into its raw folder as they arrive. Only one machine should collect.
+send_raw = false
+collect_sent = false
 
 
 

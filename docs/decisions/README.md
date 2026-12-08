@@ -72,3 +72,4 @@ records; describe what happened, not who or where.
 | [0028](0028-offfeed-signals.md) | 2026-10-13 | Off-feed signals annotate plays | Plays the For You feed probably did not serve are marked, not filtered; one implementation in fyp |
 | [0029](0029-second-machine-backlog-annotation.md) | 2026-11-26 | A second machine annotates the backlog | Its own list with claims, it gives way to the hosted annotator, one consolidation a night; off by default |
 | [0030](0030-extracted-fields-in-the-annotation-contract.md) | 2026-12-07 | Extracted fields in the annotation contract | Stills, soundtrack and picture and sound vectors declared beside the coded fields, own versions, made in the same pass; off by default |
+| [0031](0031-cloud-extraction-job.md) | 2026-12-08 | Extracted fields for videos annotated elsewhere, made in the cloud | A Cloud Run job beside the videos with the second machine's tools and ffmpeg; the stills and soundtrack sent to the second machine |

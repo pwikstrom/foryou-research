@@ -42,6 +42,16 @@ public version. Entries below describe the Hub as it stands at that release.
   The second machine's weekly drift check compares the vectors too. Off by
   default; the Hub does not read the vectors yet
   ([decision 0030](docs/decisions/0030-extracted-fields-in-the-annotation-contract.md)).
+- **Picture and sound for videos annotated elsewhere, made in the cloud.** A
+  Cloud Run job (`web_interface/workers/extraction_job.py`, image
+  `Dockerfile.extraction`) makes the extracted fields of every annotated video
+  that lacks them, beside the videos in the bucket, so Gemini's batch
+  annotations and older videos get them too. Its image carries ffmpeg at the
+  second machine's version, built from source, so both make the same vectors.
+  The stills and soundtrack it makes are sent to the machine with
+  `[extraction] collect_sent = true`, which moves them to its disk
+  (`backlog_annotator collect`, and in the background during `run`)
+  ([decision 0031](docs/decisions/0031-cloud-extraction-job.md)).
 
 - **A second machine fetches videos ahead and checks itself weekly.** The
   backlog annotator downloads each chunk's videos ahead of the local model

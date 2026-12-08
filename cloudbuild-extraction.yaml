@@ -1,0 +1,14 @@
+# Cloud Build config for the cloud extraction job's image (Dockerfile.extraction).
+# Like cloudbuild-app.yaml it carries no project-specific detail: both image
+# paths come in through --substitutions (see DEVELOPING.md "Extraction job").
+# _GIT_SHA (optional) names the commit being built.
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    args: ['build', '-f', 'Dockerfile.extraction', '--build-arg', 'BASE_IMAGE=${_BASE_IMAGE}', '--build-arg', 'GIT_SHA=${_GIT_SHA}', '-t', '${_EXTRACTION_IMAGE}', '.']
+images:
+  - '${_EXTRACTION_IMAGE}'
+options:
+  machineType: 'E2_HIGHCPU_8'
+timeout: '3600s'
+substitutions:
+  _GIT_SHA: unknown

@@ -652,6 +652,7 @@ python -m web_interface.workers.backlog_annotator add --all            # every a
 python -m web_interface.workers.backlog_annotator pause                # also: resume, retry-failed, empty [--lane], remove --file ids.txt
 python -m web_interface.workers.backlog_annotator retry-failed --file ids.txt   # only these failed videos; without --file, all of them
 python -m web_interface.workers.backlog_annotator drift --init ids.txt # set up the weekly drift check (below); also: drift --now, drift
+python -m web_interface.workers.backlog_annotator collect               # move the stills and soundtrack the cloud job sent into this machine's raw folder (below)
 ```
 
 Two environment variables make a machine a second annotator. Neither is ever
@@ -733,3 +734,51 @@ python -m web_interface.workers.backlog_annotator drift --dir ~/fyp_local/drift 
 
 The first run makes the baseline; `drift --now` asks for a run at the next
 chunk boundary; `drift` lists the runs.
+
+### Extraction Job in the Cloud (Picture and Sound for Videos Annotated Elsewhere)
+
+The annotation pass makes the contract's extracted fields (stills, soundtrack,
+picture and sound vectors) only where it holds the video file: on a second
+machine and on local installs. Videos annotated through Gemini's batch service,
+and every video annotated before the fields existed, get them from the
+extraction job instead (`web_interface/workers/extraction_job.py`,
+[decision 0031](docs/decisions/0031-cloud-extraction-job.md)). It runs as a
+Cloud Run job in the bucket's region, so reading the videos costs no download
+charge. Its image (`Dockerfile.extraction`) is the base image plus the tools in
+a Python of their own (`requirements-extraction.txt`), their two models, and
+ffmpeg at the second machine's version, so both make the same vectors.
+
+```bash
+# Build the image (about 15 minutes; ffmpeg is compiled from source).
+gcloud builds submit --config=cloudbuild-extraction.yaml \
+  --substitutions=_BASE_IMAGE=australia-southeast1-docker.pkg.dev/<gcp-project>/cloud-run-source-deploy/fyp-base:latest,_EXTRACTION_IMAGE=australia-southeast1-docker.pkg.dev/<gcp-project>/cloud-run-source-deploy/fyp-extract:latest,_GIT_SHA=$(git rev-parse --short=12 HEAD) \
+  --project=<gcp-project> --region=australia-southeast1
+
+# Create the job once (2 processors is the cheapest per video).
+gcloud run jobs create fyp-extract \
+  --image=australia-southeast1-docker.pkg.dev/<gcp-project>/cloud-run-source-deploy/fyp-extract:latest \
+  --region=australia-southeast1 --project=<gcp-project> \
+  --cpu=2 --memory=4Gi --tasks=200 --parallelism=50 --task-timeout=24h --max-retries=3 \
+  --set-env-vars=FYP_FORCE_GCS=1,FYP_GCS_BUCKET_NAME=<bucket>
+
+# How many annotated videos still need their fields (no tools needed):
+gcloud run jobs execute fyp-extract --region=australia-southeast1 --args=count --tasks=1 --wait
+
+# Run it.
+gcloud run jobs execute fyp-extract --region=australia-southeast1
+```
+
+Each task takes its own share of the videos (split by a checksum of the id),
+stores rows every 500 videos, and stops cleanly on a stop signal; a task that
+fails loses at most one chunk, and running the job again carries on where it
+stopped, because a video that has its fields is never listed again. Its rows
+say `machine = cloud`. `--limit N` and `--ids-file` (one id per line, the file
+in the image) narrow a run for a test.
+
+**The stills and soundtrack go to the second machine.** The job keeps none
+itself (`send_raw` in `config/extraction_job.toml`): each one waits in the
+bucket under `extracted/sent/` until the machine with `[extraction]
+collect_sent = true` and a `raw_folder` moves it there. `backlog_annotator run`
+collects in the background on that machine; `backlog_annotator collect` does it
+once, until none are waiting. A file is removed from the bucket only after it
+is in place with the right size. Only one machine should collect.
