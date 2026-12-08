@@ -36,14 +36,20 @@ _STRUCTURE_KEYS = frozenset({"name", "tool", "from"})
 # What each tool reads ("video" = the video file, or the kind of another
 # extracted field), what it makes, and its settings: name -> (type, min, max).
 # A tool's revision goes up whenever its code changes what it makes, which
-# gives every field made with it a new version.
+# gives every field made with it a new version. Stills revision 2 (2026-12-08):
+# each still cut at its own moment, one every so many seconds, one from each
+# image of a slideshow (revision 1 took a fixed number in one pass and usually
+# lost the last still to ffmpeg's rounding of the video's end).
 TOOLS: dict[str, dict] = {
     "stills": {
         "reads": "video",
         "makes": "stills",
-        "revision": 1,
+        "revision": 2,
         "settings": {
-            "count": (int, 1, 64),
+            "interval_seconds": (int, 1, 60),
+            "min_count": (int, 1, 64),
+            "max_count": (int, 1, 64),
+            "slideshow_image_seconds": (int, 1, 10),
             "height": (int, 64, 2160),
             "jpeg_quality": (int, 2, 31),
         },
@@ -155,6 +161,13 @@ def validate(contract: dict) -> list[str]:
                 errors.append(f"{where}: '{key}' must be a non-empty string")
             elif kind is int and low is not None and not low <= value <= high:
                 errors.append(f"{where}: '{key}' must be between {low} and {high}")
+        low, high = settings.get("min_count"), settings.get("max_count")
+        if (
+            tool == "stills"
+            and all(isinstance(v, int) and not isinstance(v, bool) for v in (low, high))
+            and low > high
+        ):
+            errors.append(f"{where}: 'min_count' must not be above 'max_count'")
     return errors
 
 

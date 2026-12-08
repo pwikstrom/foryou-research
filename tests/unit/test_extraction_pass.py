@@ -21,7 +21,16 @@ from fyp.annotation.extraction import annotation_pass, engine, runner, spec, sto
 from fyp.core.fyp_config import get_config
 
 FIELDS = [
-    {"name": "stills", "tool": "stills", "count": 2, "height": 64, "jpeg_quality": 4},
+    {
+        "name": "stills",
+        "tool": "stills",
+        "interval_seconds": 4,
+        "min_count": 2,
+        "max_count": 4,
+        "slideshow_image_seconds": 2,
+        "height": 64,
+        "jpeg_quality": 4,
+    },
     {"name": "soundtrack", "tool": "soundtrack", "bitrate_kbps": 32},
     {"name": "picture_vector", "tool": "siglip2", "from": "stills", "model": "m/siglip"},
     {
@@ -396,7 +405,9 @@ def test_engine_cuts_stills_and_soundtrack_from_a_real_video(tmp_path):
     )  # fmt: skip
     info = engine.probe(str(video))
     assert info["has_audio"] and info["has_video"] and 3.5 < info["duration"] < 4.5
-    files = engine.cut_stills(str(video), str(tmp_path / "st"), info["duration"], 4, 64, 4)
+    assert info["fps"] == pytest.approx(10)
+    times = engine.still_times(info["duration"], info["fps"], 1, 4, 32, 2)
+    files = engine.cut_stills(str(video), str(tmp_path / "st"), times, 64, 4)
     assert [os.path.basename(f) for f in files] == ["1.jpg", "2.jpg", "3.jpg", "4.jpg"]
     engine.encode_soundtrack(str(video), str(tmp_path / "s.ogg"), 32)
     assert (tmp_path / "s.ogg").stat().st_size > 100
@@ -407,13 +418,114 @@ def test_engine_cuts_stills_and_soundtrack_from_a_real_video(tmp_path):
         {
             "name": "stills",
             "tool": "stills",
-            "settings": {"count": 4, "height": 64, "jpeg_quality": 4},
+            "settings": {
+                "interval_seconds": 1,
+                "min_count": 4,
+                "max_count": 32,
+                "slideshow_image_seconds": 2,
+                "height": 64,
+                "jpeg_quality": 4,
+            },
         },
         {"name": "soundtrack", "tool": "soundtrack", "settings": {"bitrate_kbps": 32}},
     ]
     result = engine.run_item(str(video), str(tmp_path / "w"), fields, engine.Tools("cpu"))
     assert result["fields"]["stills"]["count"] == 4
     assert result["fields"]["soundtrack"]["has_sound"] is True
+
+
+@pytest.mark.parametrize(
+    ("duration", "fps", "expected"),
+    [
+        (2.0, 30.0, 8),  # very short: the floor of 8
+        (30.0, 30.0, 8),  # 7.5 rounds to 8
+        (60.0, 30.0, 15),  # one every 4 seconds
+        (600.0, 30.0, 32),  # long: at most 32
+        (2.0, 1.0, 1),  # a slideshow of one image
+        (22.0, 1.0, 11),  # a slideshow of 11 images: one each
+        (80.0, 1.0, 32),  # a slideshow of 40 images: 32 of them
+    ],
+)
+def test_still_times_follow_the_length_and_the_slideshow_images(duration, fps, expected):
+    times = engine.still_times(duration, fps, 4, 8, 32, 2)
+    assert len(times) == expected
+    assert all(0 < t < duration for t in times) and times == sorted(times)
+    if fps == 1.0:
+        images = [int(t // 2) for t in times]
+        assert len(set(images)) == len(images)  # never the same image twice
+    else:
+        share = duration / expected
+        assert times[0] == pytest.approx(share / 2) and times[-1] == pytest.approx(
+            duration - share / 2
+        )
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_every_still_is_cut_even_where_the_video_ends(tmp_path):
+    # Revision 1 cut the stills in one pass and lost the last one to ffmpeg's
+    # rounding of the video's end for lengths like this one.
+    import subprocess
+
+    video = tmp_path / "v.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=duration=8.1:size=96x64:rate=30",
+         "-pix_fmt", "yuv420p", str(video)],
+        check=True,
+    )  # fmt: skip
+    info = engine.probe(str(video))
+    times = engine.still_times(info["duration"], info["fps"], 4, 8, 32, 2)
+    files = engine.cut_stills(str(video), str(tmp_path / "st"), times, 64, 4)
+    assert len(files) == 8
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_a_file_that_ends_early_gives_the_stills_before_the_end(tmp_path):
+    import subprocess
+
+    whole = tmp_path / "whole.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=duration=40:size=96x64:rate=10",
+         "-g", "10", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(whole)],
+        check=True,
+    )  # fmt: skip
+    short = tmp_path / "short.mp4"
+    data = whole.read_bytes()
+    short.write_bytes(data[: len(data) // 2])  # the file says 40 s but holds about 20
+    info = engine.probe(str(short))
+    assert info["duration"] == pytest.approx(40, abs=0.5)
+    times = engine.still_times(info["duration"], info["fps"], 4, 8, 32, 2)
+    assert len(times) == 10
+    files = engine.cut_stills(str(short), str(tmp_path / "st"), times, 64, 4)
+    names = [os.path.basename(f) for f in files]
+    assert 2 <= len(files) < 10
+    assert names == [f"{k + 1}.jpg" for k in range(len(files))]  # the earliest ones
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_a_slideshow_gets_one_still_from_each_image(tmp_path):
+    import subprocess
+
+    from PIL import Image
+
+    video = tmp_path / "slides.mp4"
+    colours = ["red", "lime", "blue"]
+    command = ["ffmpeg", "-v", "error"]
+    for colour in colours:
+        command += ["-f", "lavfi", "-i", f"color=c={colour}:s=64x64:d=2:r=1"]
+    command += ["-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0", "-r", "1", "-pix_fmt", "yuv420p",
+                str(video)]  # fmt: skip
+    subprocess.run(command, check=True)
+    info = engine.probe(str(video))
+    assert engine.is_slideshow(info["fps"])
+    times = engine.still_times(info["duration"], info["fps"], 4, 8, 32, 2)
+    files = engine.cut_stills(str(video), str(tmp_path / "st"), times, 64, 4)
+    assert len(files) == 3
+    seen = []
+    for path in files:
+        with Image.open(path) as image:
+            r, g, b = image.convert("RGB").resize((1, 1)).getpixel((0, 0))
+        seen.append(max(("red", r), ("lime", g), ("blue", b), key=lambda x: x[1])[0])
+    assert seen == colours
 
 
 def test_vectors_survive_the_trip_through_text():

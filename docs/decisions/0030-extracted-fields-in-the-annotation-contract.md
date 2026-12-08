@@ -54,3 +54,18 @@ place where the Hub's knowledge about a video is defined.
   stills by open tools, which mostly added background things at a real cost.
   A tool can be added later as an extracted field, working on the kept stills.
 - The Hub does not yet read the picture and sound vectors.
+
+## Update, 2026-12-08: how the stills are chosen
+
+- **One still every 4 seconds, at least 8, at most 32,** each in the middle of
+  its equal share of the video, so the picture follows the video's length as
+  the sound does (one stretch every 10 seconds). A slideshow made from a photo
+  post (a video at one frame a second) gets one still from each image instead.
+  Against a dense reference (a still every second or closer) on 1,000 videos,
+  this rule's picture vector matched at a median similarity of 0.998 at every
+  length; a fixed 8 stills matched at 0.996, a little less for long videos.
+- **Each still is cut at its own moment.** The first rule cut 8 stills in one
+  pass, and ffmpeg's rounding of the video's end usually dropped the last one
+  (two videos in three had 7). The stills tool's revision went from 1 to 2, so
+  the stills and the picture vector have new versions and the earlier ones are
+  never mixed with them.

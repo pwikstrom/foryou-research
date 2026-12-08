@@ -29,8 +29,9 @@ public version. Entries below describe the Hub as it stands at that release.
 ### Added
 
 - **Picture and sound in the annotation pass.** The annotation contract can
-  declare extracted fields (`[[extracted]]`) beside the coded ones: eight
-  stills, the soundtrack, and picture (SigLIP 2) and sound (CLAP) vectors,
+  declare extracted fields (`[[extracted]]`) beside the coded ones: stills
+  (one every 4 seconds, at least 8 and at most 32; one from each image of a
+  slideshow), the soundtrack, and picture (SigLIP 2) and sound (CLAP) vectors,
   taken from the video file by fixed tools with fixed settings. They have
   their own versions, so every existing annotation version is unchanged. A
   machine with `[extraction] enabled = true` makes them in the same pass as

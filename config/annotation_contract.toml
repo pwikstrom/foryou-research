@@ -300,10 +300,13 @@ description = "What the video asks viewers to do, in a few words, e.g. 'follow f
 [[extracted]]
 name = "stills"
 tool = "stills"
-count = 8
+interval_seconds = 4
+min_count = 8
+max_count = 32
+slideshow_image_seconds = 2
 height = 512
 jpeg_quality = 4
-desc = "Eight stills spread evenly over the video, at 1/16, 3/16, ... of its length, kept as JPEG."
+desc = "One still every 4 seconds (at least 8, at most 32), each in the middle of its equal share of the video; a slideshow made from a photo post gets one still from each image instead. Kept as JPEG."
 
 [[extracted]]
 name = "soundtrack"

@@ -15,9 +15,13 @@ per line on standard input and answers each with one line on standard output
 Each tool follows a fixed recipe, so the same settings always give the same
 vectors:
 
-* ``stills``: ffmpeg cuts ``count`` stills at 1/(2·count), 3/(2·count), ... of
-  the video's length, ``height`` pixels high, JPEG at ffmpeg quality
-  ``jpeg_quality``.
+* ``stills``: one still every ``interval_seconds`` (at least ``min_count``, at
+  most ``max_count``), each in the middle of its equal share of the video; a
+  slideshow (a video at exactly one frame a second, as the Hub makes them from
+  photo posts, each image shown ``slideshow_image_seconds``) gets one still
+  from each image instead, at most ``max_count`` spread over the images (see
+  :func:`still_times`). ffmpeg cuts each still at its own moment, ``height``
+  pixels high, JPEG at ffmpeg quality ``jpeg_quality``.
 * ``soundtrack``: ffmpeg encodes the sound in mono with Opus at
   ``bitrate_kbps``. A video without sound has none.
 * ``siglip2``: each still through the SigLIP 2 image tower; every still's
@@ -29,7 +33,6 @@ vectors:
 """
 
 import base64
-import glob
 import json
 import os
 import subprocess
@@ -47,8 +50,17 @@ def _run(cmd: list[str]) -> bytes:
     return done.stdout
 
 
+def _frame_rate(text: str | None) -> float | None:
+    """ffprobe's ``num/den`` frame rate as a number; None when it gives none."""
+    try:
+        num, den = (float(x) for x in str(text).split("/"))
+    except (TypeError, ValueError):
+        return None
+    return num / den if num > 0 and den > 0 else None
+
+
 def probe(video: str) -> dict:
-    """The video's length in seconds and whether it has sound and picture."""
+    """The video's length in seconds, its frame rate, and whether it has sound and picture."""
     info = json.loads(
         _run(
             [
@@ -56,52 +68,96 @@ def probe(video: str) -> dict:
                 "-v",
                 "error",
                 "-show_entries",
-                "stream=codec_type:format=duration",
+                "stream=codec_type,avg_frame_rate:format=duration",
                 "-of",
                 "json",
                 video,
             ]
         )
     )
-    kinds = {s.get("codec_type") for s in info.get("streams", [])}
+    streams = info.get("streams", [])
+    kinds = {s.get("codec_type") for s in streams}
     try:
         duration = float(info["format"]["duration"])
     except (KeyError, TypeError, ValueError):
         raise RuntimeError("ffprobe gave no length for the video") from None
     if duration <= 0:
         raise RuntimeError("the video has no length")
-    return {"duration": duration, "has_audio": "audio" in kinds, "has_video": "video" in kinds}
+    picture = [s for s in streams if s.get("codec_type") == "video"]
+    return {
+        "duration": duration,
+        "has_audio": "audio" in kinds,
+        "has_video": bool(picture),
+        "fps": _frame_rate(picture[0].get("avg_frame_rate")) if picture else None,
+    }
+
+
+def is_slideshow(fps: float | None) -> bool:
+    """A video at exactly one frame a second: how the Hub makes slideshows from photo posts."""
+    return fps is not None and abs(fps - 1.0) < 1e-6
+
+
+def still_times(
+    duration: float,
+    fps: float | None,
+    interval_seconds: int,
+    min_count: int,
+    max_count: int,
+    slideshow_image_seconds: int,
+) -> list[float]:
+    """Where the stills are cut, in seconds from the start of the video.
+
+    A video gets one still every ``interval_seconds``, rounded to the nearest
+    whole number of stills, at least ``min_count`` and at most ``max_count``;
+    each still sits in the middle of its equal share of the video. A slideshow
+    (see :func:`is_slideshow`) gets one still from each image instead, a
+    quarter of the way into the image's ``slideshow_image_seconds``; with more
+    images than ``max_count``, ``max_count`` of them spread evenly.
+    """
+    if is_slideshow(fps):
+        images = max(1, round(duration / slideshow_image_seconds))
+        count = min(images, max_count)
+        picks = [int((k + 0.5) * images / count) for k in range(count)]
+        return [(image + 0.25) * slideshow_image_seconds for image in picks]
+    count = min(max_count, max(min_count, round(duration / interval_seconds)))
+    return [(k + 0.5) * duration / count for k in range(count)]
 
 
 def cut_stills(
-    video: str, out_dir: str, duration: float, count: int, height: int, jpeg_quality: int
+    video: str, out_dir: str, times: list[float], height: int, jpeg_quality: int
 ) -> list[str]:
-    """Cut ``count`` evenly spread stills; returns their files in order."""
+    """Cut one still at each of ``times``; returns their files in order.
+
+    Each still is the first frame at or after its moment: ffmpeg jumps to the
+    nearest key frame before it and reads on from there, so the whole video is
+    never read. All stills come from one ffmpeg run. In a file that ends
+    early, one still past the end fails that whole run, so any still it did
+    not make is then cut on its own; a still past the end is left out.
+    """
     os.makedirs(out_dir, exist_ok=True)
-    _run(
-        [
-            "ffmpeg",
-            "-v",
-            "error",
-            "-ss",
-            f"{duration / (2 * count):.3f}",
-            "-i",
-            video,
-            "-vf",
-            f"fps={count}/{duration:.3f},scale=-2:{height}",
-            "-frames:v",
-            str(count),
-            "-q:v",
-            str(jpeg_quality),
-            os.path.join(out_dir, "%d.jpg"),
-        ]
-    )
-    files = sorted(
-        glob.glob(os.path.join(out_dir, "*.jpg")),
-        key=lambda p: int(os.path.splitext(os.path.basename(p))[0]),
-    )
+    paths = [os.path.join(out_dir, f"{k + 1}.jpg") for k in range(len(times))]
+    output = ["-frames:v", "1", "-vf", f"scale=-2:{height}", "-q:v", str(jpeg_quality)]
+    command = ["ffmpeg", "-v", "error", "-y"]
+    for moment in times:
+        command += ["-ss", f"{moment:.3f}", "-i", video]
+    for k, path in enumerate(paths):
+        command += ["-map", f"{k}:v:0", *output, path]
+    done = subprocess.run(command, capture_output=True, check=False)
+
+    def made(path: str) -> bool:
+        return os.path.exists(path) and os.path.getsize(path) > 0
+
+    if not all(made(p) for p in paths):
+        for moment, path in zip(times, paths, strict=True):
+            if not made(path):
+                one = ["ffmpeg", "-v", "error", "-y", "-ss", f"{moment:.3f}", "-i", video]
+                done = subprocess.run([*one, "-map", "0:v:0", *output, path], capture_output=True)
+    files = [p for p in paths if made(p)]
     if not files:
-        raise RuntimeError("no still could be cut from the video")
+        message = done.stderr.decode("utf-8", "replace").strip().splitlines()
+        raise RuntimeError(
+            f"no still could be cut from the video: {(message or ['no message'])[-1][:300]}"
+        )
     return files
 
 
@@ -269,11 +325,18 @@ def _make(
     if tool == "stills":
         if not info["has_video"]:
             raise RuntimeError("the video has no picture")
+        times = still_times(
+            info["duration"],
+            info.get("fps"),
+            settings["interval_seconds"],
+            settings["min_count"],
+            settings["max_count"],
+            settings["slideshow_image_seconds"],
+        )
         files = cut_stills(
             video,
             os.path.join(work_dir, field["name"]),
-            info["duration"],
-            settings["count"],
+            times,
             settings["height"],
             settings["jpeg_quality"],
         )

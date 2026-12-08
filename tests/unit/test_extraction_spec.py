@@ -86,7 +86,16 @@ def _contract_with(entries: list[dict]) -> dict:
     return contract
 
 
-_STILLS = {"name": "stills", "tool": "stills", "count": 8, "height": 512, "jpeg_quality": 4}
+_STILLS = {
+    "name": "stills",
+    "tool": "stills",
+    "interval_seconds": 4,
+    "min_count": 8,
+    "max_count": 32,
+    "slideshow_image_seconds": 2,
+    "height": 512,
+    "jpeg_quality": 4,
+}
 _PICTURE = {
     "name": "picture_vector",
     "tool": "siglip2",
@@ -113,9 +122,10 @@ _SOUND = {
         ([_STILLS, _SOUND, {**_PICTURE, "from": "sound_vector"}], "is not that"),
         ([{**_SOUND, "from": "stills"}, _STILLS], "reads the video file"),
         ([{**_STILLS, "heigth": 512}], "unknown setting 'heigth'"),
-        ([{k: v for k, v in _STILLS.items() if k != "count"}], "missing setting 'count'"),
-        ([{**_STILLS, "count": "8"}], "must be a whole number"),
-        ([{**_STILLS, "count": 0}], "between 1 and 64"),
+        ([{k: v for k, v in _STILLS.items() if k != "max_count"}], "missing setting 'max_count'"),
+        ([{**_STILLS, "interval_seconds": "4"}], "must be a whole number"),
+        ([{**_STILLS, "max_count": 0}], "between 1 and 64"),
+        ([{**_STILLS, "min_count": 40}], "'min_count' must not be above 'max_count'"),
         ([{**_STILLS, "name": "objects"}], "already used by a coded field"),
         ([_STILLS, _STILLS], "duplicate extracted field name"),
         ([{**_SOUND, "model": ""}], "non-empty string"),
@@ -147,6 +157,22 @@ def test_a_setting_changes_its_field_and_what_is_made_from_it_only():
     assert taller["stills"] != base["stills"]
     assert taller["picture_vector"] != base["picture_vector"]
     assert taller["sound_vector"] == base["sound_vector"]
+
+
+def test_a_new_tool_revision_changes_the_versions(monkeypatch):
+    base = _versions([_STILLS, _PICTURE, _SOUND])
+    monkeypatch.setitem(spec.TOOLS["stills"], "revision", spec.TOOLS["stills"]["revision"] + 1)
+    after = _versions([_STILLS, _PICTURE, _SOUND])
+    assert after["stills"] != base["stills"]
+    assert after["picture_vector"] != base["picture_vector"]
+    assert after["sound_vector"] == base["sound_vector"]
+
+
+def test_the_contract_shows_slideshow_images_as_long_as_the_hub_makes_them():
+    from fyp.scrape.platform_scraper import SLIDESHOW_SECONDS_PER_IMAGE
+
+    stills = next(f for f in spec.extracted_fields(_baked()) if f["tool"] == "stills")
+    assert stills["settings"]["slideshow_image_seconds"] == SLIDESHOW_SECONDS_PER_IMAGE
 
 
 def test_with_sources_adds_what_a_field_is_made_from():
