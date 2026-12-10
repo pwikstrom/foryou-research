@@ -41,6 +41,10 @@ that cannot read the backlog tries again later, a video that cannot be fetched
 stays listed rather than failing, and a chunk's results are held until they
 can be saved. Nothing an outage causes counts against a video or stops the run.
 
+After ``--unload-after`` minutes (15) without a chunk, the model copies and
+the extraction tools are stopped to give back their memory; the next chunk
+starts them again.
+
 Not a registered Hub worker (hence no ``run_`` prefix): it is started by hand
 or as a service on the second machine, never from the web UI or Cloud Tasks.
 
@@ -55,6 +59,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 # A chunk that brings back no result at all (its results could not be read
@@ -63,6 +68,10 @@ MAX_EMPTY_CHUNKS = 3
 # Seconds to wait before looking again when there is nothing to take: every id
 # in reach is spoken for, the backlog is paused, or it is empty.
 IDLE_WAIT_S = 120
+# Minutes without a chunk after which the model copies and the extraction
+# tools are stopped to give back their memory (about 85 GB on the Mac Studio,
+# held even while idle). The next chunk starts them again (about a minute).
+IDLE_UNLOAD_MINUTES = 15
 # Videos per claim. Each chunk ends with the copies idle while its results are
 # written and the next chunk is claimed (about 30 s in the first pilot, more as
 # the backlog's lists grow), so larger chunks lose less time. A process that is
@@ -132,6 +141,28 @@ def start_collecting(stop_requested, log=None, sleep=time.sleep):
     return thread
 
 
+def unload_models() -> list[str]:
+    """Stop the model copies and the extraction tools, to give back their memory.
+
+    Both start again by themselves on their next video. A model loaded inside
+    this process (one copy, no child processes) stays loaded: MLX cannot
+    reliably free it.
+
+    Returns:
+        What was stopped, for the log (empty when nothing was running).
+    """
+    from fyp.annotation.backends import qwen_copies
+    from fyp.annotation.extraction import runner
+
+    freed = []
+    copies = qwen_copies.unload_pool()
+    if copies:
+        freed.append(f"{copies} model {'copy' if copies == 1 else 'copies'}")
+    if runner.stop_engine():
+        freed.append("the extraction tools")
+    return freed
+
+
 def run(
     chunk: int = DEFAULT_CHUNK,
     max_chunks: int | None = None,
@@ -143,6 +174,9 @@ def run(
     media_ahead_dir: str | None = None,
     drift_dir: str | None = None,
     drift_check=None,
+    unload_after: float | None = IDLE_UNLOAD_MINUTES * 60,
+    unload=None,
+    clock=time.monotonic,
 ) -> dict:
     """Work through the backlog until a limit is hit or a stop is asked.
 
@@ -160,6 +194,13 @@ def run(
             folder (``None`` = each video is downloaded when it is needed).
         drift_dir: The weekly drift check's folder (``None`` = no check).
         drift_check: ``() -> summary``; runs the drift check (injected in tests).
+        unload_after: Seconds without a chunk (or drift check) after which the
+            model copies and the extraction tools are stopped to give back
+            their memory; the next chunk starts them again. ``None`` or 0 =
+            never.
+        unload: ``() -> list of what was stopped``; defaults to
+            :func:`unload_models` (injected in tests).
+        clock: Seconds, for the idle time (injected in tests).
 
     Returns:
         ``{"chunks", "ok", "fail", "dropped", "remaining", "reason"}``.
@@ -236,6 +277,9 @@ def run(
     empty_in_a_row = 0
     reason = ""
     last_chunk_at = None  # when this run last wrote result files
+    unload = unload or unload_models
+    # Since when nothing has used the models, and whether they were unloaded since.
+    idle = {"since": clock(), "unloaded": False}
 
     def _status(state: str, **extra) -> None:
         elapsed = max((backlog._now() - started).total_seconds(), 1.0)
@@ -253,6 +297,33 @@ def run(
             **extra,
         )
 
+    def _busy() -> None:
+        """The models were just used: the idle time starts again."""
+        idle["since"], idle["unloaded"] = clock(), False
+
+    def _unload_due_in() -> float | None:
+        """Seconds until the models are unloaded (None = not due: off, or already done)."""
+        if not unload_after or idle["unloaded"]:
+            return None
+        return max(0.0, unload_after - (clock() - idle["since"]))
+
+    def _maybe_unload() -> None:
+        """Unload the models once they have been idle long enough."""
+        if _unload_due_in() != 0.0:
+            return
+        idle["unloaded"] = True
+        try:
+            freed = unload()
+        except Exception as exc:
+            say(f"Could not unload the models ({exc!r}); they stay loaded.")
+            return
+        if freed:
+            say(
+                f"Nothing to annotate for {unload_after / 60:.0f} min: stopped "
+                f"{' and '.join(freed)} to give back their memory; the next chunk "
+                "starts them again."
+            )
+
     def _maybe_check_drift(remaining) -> None:
         if not drift_check or not backlog_drift.due(drift_dir):
             return
@@ -263,6 +334,8 @@ def run(
         except Exception as exc:
             say(f"Drift check failed (the backlog carries on): {exc!r}")
             return
+        finally:
+            _busy()
         line = backlog_drift.describe(drift["last"])
         say(f"Drift check: {line}")
         if drift["last"].get("drifted") or drift["last"].get("failed"):
@@ -281,6 +354,20 @@ def run(
             return False
         # No status write here: it would only time out while offline.
         say(f"Offline while {what}: waiting for the connection.")
+        due = _unload_due_in()
+        if due is not None:
+            # A long outage is idle time too: wake when the models are due
+            # to be unloaded, unload them, and wait on.
+            woke = threading.Event()
+            timer = threading.Timer(due, woke.set)
+            timer.daemon = True
+            timer.start()
+            try:
+                back = network_wait.wait_until_online(what, stop_event=woke)
+            finally:
+                timer.cancel()
+            if not back:
+                _maybe_unload()
         network_wait.wait_until_online(what)
         say("Connection back: carrying on.")
         return True
@@ -306,6 +393,7 @@ def run(
                 raise
             say(f"Could not claim a chunk ({exc}); trying again.")
             if not _wait_for_connection("claiming a chunk"):
+                _maybe_unload()
                 _status("running", remaining=remaining, note="waiting: the backlog cannot be read")
                 sleep(IDLE_WAIT_S)
             continue
@@ -322,6 +410,7 @@ def run(
             else:
                 reason = "backlog empty"
                 break
+            _maybe_unload()
             _status("running", remaining=remaining, note=note)
             sleep(IDLE_WAIT_S)
             continue
@@ -334,6 +423,7 @@ def run(
             beat = functools.partial(_status, "running", remaining=remaining, in_progress=len(ids))
             with backlog.ClaimHeartbeat(claim_id, on_beat=beat):
                 ok_ids, fail_ids = annotate(ids)
+            _busy()
         except BaseException as exc:
             _release(claim_id)
             _status("stopped", remaining=remaining, note=f"stopped on an error: {exc!r}"[:300])
@@ -472,6 +562,14 @@ def main(argv=None) -> int:
         default=backlog_drift.default_dir(),
         help=f"Run the weekly drift check with this folder (or set {backlog_drift.DRIFT_DIR_ENV})",
     )
+    p_run.add_argument(
+        "--unload-after",
+        type=float,
+        default=IDLE_UNLOAD_MINUTES,
+        metavar="MINUTES",
+        help="Stop the model copies and extraction tools after this many minutes without a "
+        f"chunk, to give back their memory (default {IDLE_UNLOAD_MINUTES}; 0 = never)",
+    )
     sub.add_parser("status", help="Show the backlog and the worker's last report")
     p_add = sub.add_parser("add", help="Put videos in the backlog")
     source = p_add.add_mutually_exclusive_group(required=True)
@@ -607,6 +705,7 @@ def main(argv=None) -> int:
                 log=log,
                 media_ahead_dir=None if args.no_media_ahead else args.media_ahead_dir,
                 drift_dir=args.drift_dir,
+                unload_after=args.unload_after * 60 if args.unload_after > 0 else None,
             )
         except BaseException as exc:
             notify(f"Backlog annotation stopped on an error: {exc!r}")

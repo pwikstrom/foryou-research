@@ -156,6 +156,11 @@ class Engine:
         except Exception:
             pass
 
+    @property
+    def running(self) -> bool:
+        """Whether the tool process is running."""
+        return self._proc is not None and self._proc.poll() is None
+
     def ensure_started(self) -> dict:
         """Start the process if it is not running; returns its greeting."""
         with self._lock:
@@ -237,3 +242,19 @@ def get_engine() -> Engine:
                 item_timeout=cf["item_timeout_seconds"],
             )
         return _ENGINE
+
+
+def stop_engine() -> bool:
+    """Stop the tool process while nothing needs it, to give back its memory.
+
+    The next video starts it again.
+
+    Returns:
+        Whether it was running.
+    """
+    with _ENGINE_LOCK:
+        engine = _ENGINE
+    if engine is None or not engine.running:
+        return False
+    engine.stop()
+    return True

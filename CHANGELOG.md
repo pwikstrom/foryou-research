@@ -261,6 +261,13 @@ public version. Entries below describe the Hub as it stands at that release.
 
 ### Fixed
 
+- **The second machine gives its memory back while it has nothing to
+  annotate.** The backlog annotator kept its two Qwen copies (about 83 GB on
+  the Mac Studio) and the extraction tools (about 4 GB) loaded from its first
+  chunk until it stopped, so an empty backlog left the machine about 15 GB
+  for everything else. After 15 minutes without a chunk it now stops them;
+  the next chunk starts them again (about a minute). `run --unload-after
+  MINUTES` changes the wait (0 = never).
 - **A dropped connection no longer fails videos on the second machine.** A
   lookup that could not reach the bucket read as "media not found" and was
   remembered, so a Wi-Fi drop during annotation marked videos failed for good

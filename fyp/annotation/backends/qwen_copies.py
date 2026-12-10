@@ -142,8 +142,13 @@ class _Copy:
         self._conn.send({"overrides": self._overrides})
         logger.info(f"Local Qwen copy {self.index} started (pid {self._proc.pid})")
 
-    def stop(self) -> None:
-        """Stop the child; the next request starts a fresh one."""
+    def stop(self) -> bool:
+        """Stop the child; the next request starts a fresh one.
+
+        Returns:
+            Whether a child was running.
+        """
+        running = self._proc is not None and self._proc.poll() is None
         if self._conn is not None:
             try:
                 self._conn.close()
@@ -154,6 +159,7 @@ class _Copy:
             self._proc.kill()
             self._proc.wait(timeout=30)
             self._proc = None
+        return running
 
     def run(self, request: dict) -> dict | None:
         """Send one request and wait for its row; None when the copy failed."""
@@ -208,6 +214,27 @@ class CopyPool:
         for copy in self._all:
             copy.stop()
 
+    def unload(self, timeout: float = 5.0) -> int:
+        """Stop the copies that are free, to give back their memory.
+
+        A stopped copy starts again on its next item (about a minute). A copy
+        still busy after ``timeout`` seconds is left running.
+
+        Returns:
+            How many copies were stopped.
+        """
+        taken: list[_Copy] = []
+        try:
+            for _ in self._all:
+                try:
+                    taken.append(self._idle.get(timeout=timeout))
+                except queue.Empty:
+                    break
+            return sum(1 for copy in taken if copy.stop())
+        finally:
+            for copy in taken:
+                self._idle.put(copy)
+
 
 _pool: CopyPool | None = None
 _pool_lock = threading.Lock()
@@ -240,6 +267,17 @@ def get_pool(copies: int, overrides: dict) -> CopyPool:
                 "restart the worker to change the model or the number of copies"
             )
         return _pool
+
+
+def unload_pool(timeout: float = 5.0) -> int:
+    """Stop this process's model copies while nothing needs them (see :meth:`CopyPool.unload`).
+
+    Returns:
+        How many copies were stopped (0 when none were running).
+    """
+    with _pool_lock:
+        pool = _pool
+    return pool.unload(timeout) if pool is not None else 0
 
 
 def _child_main() -> None:

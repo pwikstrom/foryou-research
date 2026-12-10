@@ -733,6 +733,15 @@ once it can. The log shows `[network] Offline ...` and `Connection back`
 lines. The model copies load their model without the network once it is on
 the disk.
 
+**Memory while idle.** The two Qwen copies hold about 83 GB and the extraction
+tools about 4 GB once a chunk has loaded them. After 15 minutes without a
+chunk (`--unload-after MINUTES`, 0 = never) `run` stops both to give the
+memory back, and says so in its log ("Nothing to annotate for 15 min:
+stopped ..."); the next chunk starts them again, which takes about a minute.
+A long outage counts as idle time. A drift check loads them too and starts
+the 15 minutes again. With `copies = 1` the model is loaded inside `run`
+itself and stays loaded (MLX cannot reliably free it).
+
 **Weekly drift check.** With a drift folder set, `run` annotates a fixed set of
 videos again once a week, between chunks, and compares the answers with the
 first run (`web_interface/services/backlog_drift.py`). The local model answers
