@@ -85,19 +85,20 @@ def run(
         stop_requested: ``() -> bool``; checked between videos.
         log: ``(dict) -> None`` for progress lines (default: one JSON line).
         fetch: ``(item_id, platform) -> (path, cleanup)`` (injected in tests;
-            default ``media_ahead.fetch``, a download from the bucket).
+            default ``media_ahead.fetch``, a download from the bucket). A video
+            it raises ``media_ahead.MediaUnavailable`` for is skipped, with no
+            row, so the next run takes it up.
         platforms: ``(ids) -> {item_id: platform}`` (injected in tests).
 
     Returns:
         ``{"videos", "fields_made", "fields_failed", "files", "reason"}``.
     """
+    from fyp.annotation.backends import media_ahead
     from fyp.annotation.extraction.annotation_pass import BatchExtraction
 
     stop_requested = stop_requested or (lambda: False)
     say = log or (lambda line: print(json.dumps(line), flush=True))
     if fetch is None:
-        from fyp.annotation.backends import media_ahead
-
         fetch = media_ahead.fetch
     if platforms is None:
         from fyp.annotation.machine_annotation import platform_map_for
@@ -124,7 +125,12 @@ def run(
             if not batch.fields_for(item_id):
                 continue
             platform = by_id.get(item_id)
-            path, cleanup = fetch(item_id, platform)
+            try:
+                path, cleanup = fetch(item_id, platform)
+            except media_ahead.MediaUnavailable as exc:
+                # Not a failure: no row, so the video is taken up again later.
+                say({"event": "unavailable", "item_id": item_id, "error": str(exc)[:300]})
+                continue
             try:
                 batch.submit(item_id, platform, path).result()
             finally:

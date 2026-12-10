@@ -14,6 +14,7 @@ import pandas as pd
 
 import fyp.annotation.annotation_versioning as annotation_versioning
 import fyp.core.data_io as data_io
+import fyp.core.network_wait as network_wait
 import fyp.scrape.scrape_queues as scrape_queues
 from fyp.annotation import response_parsing
 from fyp.annotation.recode_variables import recode_events_df, recode_fuzzy_match, rename_columns
@@ -333,11 +334,15 @@ def refine_one_raw_annotation_batch(
 
     parquet_filename = raw_json_filename.replace(".json", ".parquet")
 
-    data_io.save_parquet(
-        df=outputs_from_machine_df,
-        storage_location="machine_annotations_refined",
-        filename=parquet_filename,
-        verbose=verbose,
+    # A dropped connection is waited out (fyp.core.network_wait).
+    network_wait.keep_trying(
+        lambda: data_io.save_parquet(
+            df=outputs_from_machine_df,
+            storage_location="machine_annotations_refined",
+            filename=parquet_filename,
+            verbose=verbose,
+        ),
+        what=f"saving the refined annotations {parquet_filename}",
     )
     logger.info(
         f"Saved processed the df - shape {outputs_from_machine_df.shape} - results to '{parquet_filename}'"

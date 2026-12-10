@@ -38,3 +38,14 @@ the platform host and of `[misc] connectivity_probe_host`.
 
 - `tests/unit/conftest.py` pins the probe online for every unit test.
 - Documented in [pipeline.md](../pipeline.md#2-scraping-fypscrape).
+
+## Amended 2026-12-10
+
+The Mac's Wi-Fi dropped six times on 2026-12-10, for 30 to 33 minutes each,
+past the 30-minute local wait, which stopped the drain until someone started
+it again. A local drain now waits as long as the outage lasts (the batch's own
+deadline still applies; `[misc] scraper_offline_max_wait_seconds` sets a
+limit, 0 = none); Cloud Run keeps its 120 s. Every local batch holds before
+its bucket writes while offline, not only one that saw an outage, since the
+connection can drop as its last items finish. See
+[decision 0032](0032-a-dropped-connection-is-never-an-answer.md).

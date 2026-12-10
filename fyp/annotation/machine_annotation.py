@@ -205,10 +205,11 @@ def annotate_from_video_id_list(
             logger.info("Since this is a dry run I'm skipping the refinement step.")
             return [], []
 
-        # Videos that needed only their extracted fields: done once tried.
+        # Videos that needed only their extracted fields: done once tried and
+        # stored. Rows that could not be stored leave them listed.
         extracted_only = []
         if code_set is not None:
-            tried = extraction.done if extraction is not None else set()
+            tried = extraction.done if extraction is not None and extraction.saved else set()
             extracted_only = [
                 str(v) for v in fine_list if str(v) not in code_set and str(v) in tried
             ]

@@ -322,15 +322,16 @@ def test_the_pass_fetches_once_and_removes_the_file_after_both(monkeypatch, tmp_
         extraction=extraction,
         code_ids={"a", "b"},
     )
-    # a: both parts from one fetched file; b: coded only (fetches its own
-    # file); c: extracted only, no coded row.
-    assert sorted(fetched) == ["a", "c"]
+    # a: both parts from one fetched file; b: coded only, its file fetched
+    # here too (so a dropped connection is waited out in this process, not in
+    # a model copy); c: extracted only, no coded row.
+    assert sorted(fetched) == ["a", "b", "c"]
     assert sorted(r["item_id"] for r in rows.values()) == ["a", "b"]
     by_id = {s[0]: s for s in backend.seen}
     assert by_id["a"][1] == str(tmp_path / "a.mp4") and by_id["a"][2]
-    assert by_id["b"][1] is None
+    assert by_id["b"][1] == str(tmp_path / "b.mp4") and by_id["b"][2]
     assert {s[0] for s in extraction.seen} == {"a", "c"}
-    assert not (tmp_path / "a.mp4").exists() and not (tmp_path / "c.mp4").exists()
+    assert not any((tmp_path / f"{i}.mp4").exists() for i in "abc")
 
 
 _FAKE_ENGINE = textwrap.dedent(
@@ -552,8 +553,8 @@ def test_backlog_lists_coded_videos_that_lack_extracted_fields(monkeypatch, fiel
     from web_interface.services import annotation_backlog as backlog
     from web_interface.services import collection_enrichment as ce
 
-    monkeypatch.setattr(ce, "load_status", lambda ids=None: _status())
-    monkeypatch.setattr(backlog, "done_ids", lambda: {"ok": set(), "fail": set()})
+    monkeypatch.setattr(ce, "load_status", lambda ids=None, **_: _status())
+    monkeypatch.setattr(backlog, "done_ids", lambda **_: {"ok": set(), "fail": set()})
     monkeypatch.setattr(spec, "extracted_fields", lambda contract=None: fields)
     lacking = {
         "new": ["stills"],
@@ -564,7 +565,7 @@ def test_backlog_lists_coded_videos_that_lack_extracted_fields(monkeypatch, fiel
     monkeypatch.setattr(
         store,
         "needs",
-        lambda ids, f, retry_failed=False: {i: lacking[i] for i in ids if i in lacking},
+        lambda ids, f, retry_failed=False, **_: {i: lacking[i] for i in ids if i in lacking},
     )
     candidates = ["new", "coded", "coded_done", "gave_up", "unscraped"]
 
@@ -579,12 +580,12 @@ def test_only_unsettled_videos_are_coded_again(monkeypatch):
     from web_interface.services import annotation_backlog as backlog
     from web_interface.services import collection_enrichment as ce
 
-    monkeypatch.setattr(ce, "load_status", lambda ids=None: _status())
-    monkeypatch.setattr(backlog, "done_ids", lambda: {"ok": {"w_ok"}, "fail": {"w_fail"}})
-    monkeypatch.setattr(backlog, "load_backlog", lambda: {"retry": []})
+    monkeypatch.setattr(ce, "load_status", lambda ids=None, **_: _status())
+    monkeypatch.setattr(backlog, "done_ids", lambda **_: {"ok": {"w_ok"}, "fail": {"w_fail"}})
+    monkeypatch.setattr(backlog, "load_backlog", lambda **_: {"retry": []})
     ids = ["new", "coded", "gave_up", "w_ok", "w_fail"]
     assert backlog.needing_coding(ids) == {"new"}
-    monkeypatch.setattr(backlog, "load_backlog", lambda: {"retry": ["gave_up", "w_fail"]})
+    monkeypatch.setattr(backlog, "load_backlog", lambda **_: {"retry": ["gave_up", "w_fail"]})
     assert backlog.needing_coding(ids) == {"new", "gave_up", "w_fail"}
 
 

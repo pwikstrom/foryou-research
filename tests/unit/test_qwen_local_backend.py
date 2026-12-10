@@ -166,7 +166,7 @@ def test_fetch_media_downloads_gcs_blob_directly(monkeypatch, tmp_path):
     monkeypatch.setattr(
         media_paths,
         "resolve_media",
-        lambda item_id, platform=None: {
+        lambda item_id, platform=None, **_: {
             "kind": "gcs",
             "bucket_name": "b",
             "blob_name": "media/tiktok/123.mp4",

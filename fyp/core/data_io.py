@@ -576,11 +576,18 @@ def list_mtimes(storage_location: str = "cache") -> dict[str, float]:
 
 
 def listdir(
-    storage_location: str = "cache", return_absolute_path: bool = False, verbose: bool = False
+    storage_location: str = "cache",
+    return_absolute_path: bool = False,
+    verbose: bool = False,
+    strict: bool = False,
 ) -> list:
     """
     List files in the given storage location.
     Handles GCS listing if configured.
+
+    A failed GCS listing (the connection dropped) gives an empty list, unless
+    ``strict``: then it raises, for callers that must not read "could not
+    list" as "nothing there".
     """
 
     _t_io = _time.perf_counter()
@@ -631,6 +638,8 @@ def listdir(
                 raise ValueError("GCS bucket not initialized for listdir")
 
         except Exception:
+            if strict:
+                raise
             files = []  # a failed GCS listing degrades to an empty list
 
     else:

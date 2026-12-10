@@ -428,11 +428,12 @@ self-chaining, and raises a scraper alert for a human (see
   meets an online probe while the outage is still being waited out, or that
   started before the outage ended, counts as the outage's. Outage failures
   never reach the throttle, breaker, storm guards, retry budgets or alert
-  file. Past `[misc] scraper_offline_max_wait_seconds` (1800 s local, 120 s
-  Cloud Run) the gate gives up: the batch aborts with an `offline` attr, the
-  loop / chain stops, nothing is charged and no alert is raised or cleared.
-  Before its bucket writes a batch that saw an outage holds (unbounded, local
-  only) until the network is back, so its rows are not lost to a write
+  file. A local drain waits as long as the outage lasts (its batch deadline
+  still applies). On Cloud Run, or past `[misc] scraper_offline_max_wait_seconds`
+  when that is set, the gate gives up: the batch aborts with an `offline`
+  attr, the loop / chain stops, nothing is charged and no alert is raised or
+  cleared. Before its bucket writes every local batch holds (unbounded) while
+  offline until the network is back, so its rows are not lost to a write
   timeout. `tests/unit/conftest.py` pins the probe online for every unit
   test.
 - **Batch deadline** (`download_video_threads`): waves are counted at the

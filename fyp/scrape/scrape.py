@@ -1240,13 +1240,15 @@ def download_video_threads(
             f"{int(offline_gate.offline_seconds)}s paused; {offline_state['rerun']} "
             f"item(s) re-run after the connection returned."
         )
-        if not dry_run and not os.environ.get("K_SERVICE"):
-            # Everything below writes to the bucket (failed record, alerts,
-            # rows, then the caller's queue prune). A batch that gave up on
-            # the outage — or hit its deadline during one — must not attempt
-            # that offline: the write would time out and take the run down
-            # with its scraped rows. Cloud Run has a request deadline to meet.
-            offline_gate.hold_until_online()
+    if not dry_run and not os.environ.get("K_SERVICE"):
+        # Everything below writes to the bucket (failed record, alerts, rows,
+        # then the caller's queue prune). A batch must not attempt that
+        # offline, whether it saw the outage (gave up on it, or hit its
+        # deadline during one) or the connection dropped as its last items
+        # finished: the write would time out and take the run down with its
+        # scraped rows. Returns at once when online (one probe). Cloud Run
+        # has a request deadline to meet.
+        offline_gate.hold_until_online()
 
     if throttle.total_throttle_events > 0:
         logger.info(

@@ -332,11 +332,13 @@ def normalize_settings(raw: dict | None) -> dict:
 # --------------------------------------------------------------------------- #
 
 
-def load_status(item_ids=None) -> pd.DataFrame | None:
+def load_status(item_ids=None, strict: bool = False) -> pd.DataFrame | None:
     """Enrichment status projected to the columns the planner and handoff need.
 
     Args:
         item_ids: Optional ids to restrict the read to.
+        strict: Raise when the file cannot be read (the connection dropped),
+            instead of returning None as for a file that does not exist.
 
     Returns:
         A DataFrame indexed by item_id with boolean columns, or None when
@@ -367,6 +369,8 @@ def load_status(item_ids=None) -> pd.DataFrame | None:
         df["item_id"] = df["item_id"].astype(str)
         return df.drop_duplicates(subset=["item_id"]).set_index("item_id")
     except Exception as exc:
+        if strict:
+            raise
         logger.error(f"collection_enrichment: enrichment status read failed: {exc}")
         return None
 

@@ -11,7 +11,9 @@ the rows are stored in one new file (:mod:`.store`).
 A failed extraction never fails the coding, nor the reverse: each is recorded
 on its own. When the tools cannot run on this machine at all (a library is
 missing), nothing is recorded for the batch, so its videos still need their
-extracted fields and are taken up again once the tools work.
+extracted fields and are taken up again once the tools work. Nor is anything
+recorded for a video whose file could not be fetched (the connection dropped):
+it is not a failure, and the video is taken up again later.
 """
 
 import os
@@ -21,6 +23,7 @@ import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 
 from fyp.annotation.extraction import runner, spec, store
+from fyp.core import network_wait
 from fyp.core.logging_setup import get_logger
 
 logger = get_logger(__name__)
@@ -62,7 +65,10 @@ def remake_vectors(item_id, platform: str | None = None) -> dict:
             for n in wanted
         }
 
-    path, cleanup = media_ahead.fetch(str(item_id), platform)
+    try:
+        path, cleanup = media_ahead.fetch(str(item_id), platform)
+    except media_ahead.MediaUnavailable as exc:
+        return _failed(f"media could not be fetched: {exc}"[:300])
     if path is None:
         return _failed("media not found")
     work_dir = tempfile.mkdtemp(prefix="fyp_drift_")
@@ -110,6 +116,8 @@ class BatchExtraction:
         self.rows: list[dict] = []
         self.done: set[str] = set()
         self.stored_file: str | None = None
+        # Whether the batch's rows are stored (set by finish).
+        self.saved = False
         self._by_name = {f["name"]: f for f in fields}
         # Whether this machine keeps the stills and soundtrack (store.raw_place).
         self.keep_raw = bool(store.raw_place()[0])
@@ -133,7 +141,13 @@ class BatchExtraction:
             return None
         if not fields:
             return None
-        needs = store.needs(item_ids, fields)
+        # Rows an earlier batch could not store go first, so they count below.
+        store.store_pending()
+        # A listing that fails is not "nothing made yet": wait for the connection.
+        needs = network_wait.keep_trying(
+            lambda: store.needs(item_ids, fields, strict=True),
+            what="reading which extracted fields are made",
+        )
         if not needs:
             return None
         engine = runner.get_engine()
@@ -269,14 +283,23 @@ class BatchExtraction:
     # -- end of the batch ----------------------------------------------------------
 
     def finish(self) -> dict:
-        """Wait for work in flight, store the rows, and summarise the batch."""
+        """Wait for work in flight, store the rows, and summarise the batch.
+
+        Storing waits out a dropped connection. When it keeps failing the rows
+        wait on this machine's disk (``store.store_pending`` stores them at
+        the next batch) and :attr:`saved` stays False.
+        """
         self._pool.shutdown(wait=True)
         with self._lock:
             rows = list(self.rows)
         try:
             self.stored_file = store.write_rows(rows)
+            self.saved = True
         except Exception as exc:
-            logger.error(f"[extraction] could not store {len(rows)} rows: {exc!r}")
+            logger.error(
+                f"[extraction] could not store {len(rows)} rows (kept on this disk "
+                f"if they could be written there): {exc!r}"
+            )
             self.stored_file = None
         ok = sum(1 for r in rows if r.get("ok"))
         summary = {

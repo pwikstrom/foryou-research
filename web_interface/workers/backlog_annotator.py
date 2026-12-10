@@ -36,6 +36,11 @@ does it once, until none are waiting.
 turns that off) and, with ``--drift-dir``, runs the weekly drift check between
 chunks (``web_interface/services/backlog_drift.py``).
 
+A dropped connection is waited out (``fyp/core/network_wait.py``): a claim
+that cannot read the backlog tries again later, a video that cannot be fetched
+stays listed rather than failing, and a chunk's results are held until they
+can be saved. Nothing an outage causes counts against a video or stops the run.
+
 Not a registered Hub worker (hence no ``run_`` prefix): it is started by hand
 or as a service on the second machine, never from the web UI or Cloud Tasks.
 
@@ -161,6 +166,7 @@ def run(
     """
     from fyp.annotation import annotation_versioning
     from fyp.annotation.backends import active_backend_name, media_ahead
+    from fyp.core import network_wait
     from web_interface.services import annotation_backlog as backlog
     from web_interface.services import backlog_drift
 
@@ -182,8 +188,13 @@ def run(
 
         def annotate(ids):
             platforms = platform_map_for(ids)
-            # A video already coded is in the claim only for its extracted fields.
-            code_ids = backlog.needing_coding(ids)
+            # A video already coded is in the claim only for its extracted
+            # fields. Read strictly: a file read as empty would code it again.
+            code_ids = network_wait.keep_trying(
+                lambda: backlog.needing_coding(ids, strict=True),
+                what="reading which videos still need coding",
+                retry_on=(backlog.BacklogUnreadable,),
+            )
             if not media_ahead_dir:
                 return annotate_from_video_id_list(
                     fine_list=ids,
@@ -257,6 +268,23 @@ def run(
         if drift["last"].get("drifted") or drift["last"].get("failed"):
             notify(f"Drift check: {line}")
 
+    def _release(claim_id) -> None:
+        """Drop a claim, best effort: a stale claim frees its ids by itself."""
+        try:
+            backlog.release(claim_id)
+        except Exception as exc:
+            say(f"Could not release claim {claim_id} ({exc!r}); its videos free up on their own.")
+
+    def _wait_for_connection(what: str) -> bool:
+        """Wait for the connection when it is down; True when it was down."""
+        if network_wait.is_online():
+            return False
+        # No status write here: it would only time out while offline.
+        say(f"Offline while {what}: waiting for the connection.")
+        network_wait.wait_until_online(what)
+        say("Connection back: carrying on.")
+        return True
+
     remaining = len(backlog.load_backlog()["items"])
     _status("running", remaining=remaining)
     say(f"Backlog annotator on {backend}: {remaining:,} video(s) listed.")
@@ -269,7 +297,18 @@ def run(
             reason = f"reached the {max_chunks}-chunk limit"
             break
         _maybe_check_drift(remaining)
-        claimed = backlog.claim(chunk)
+        try:
+            claimed = backlog.claim(chunk)
+        except Exception as exc:
+            # A backlog that cannot be read is not an empty one: nothing is
+            # claimed or dropped, and the claim is tried again.
+            if not (isinstance(exc, backlog.BacklogUnreadable) or network_wait.maybe_network(exc)):
+                raise
+            say(f"Could not claim a chunk ({exc}); trying again.")
+            if not _wait_for_connection("claiming a chunk"):
+                _status("running", remaining=remaining, note="waiting: the backlog cannot be read")
+                sleep(IDLE_WAIT_S)
+            continue
         if claimed is None:
             state = backlog.load_backlog()
             remaining = len(state["items"])
@@ -296,20 +335,29 @@ def run(
             with backlog.ClaimHeartbeat(claim_id, on_beat=beat):
                 ok_ids, fail_ids = annotate(ids)
         except BaseException as exc:
-            backlog.release(claim_id)
+            _release(claim_id)
             _status("stopped", remaining=remaining, note=f"stopped on an error: {exc!r}"[:300])
             raise
 
         if not ok_ids and not fail_ids:
-            backlog.release(claim_id)
-            empty_in_a_row += 1
+            _release(claim_id)
             say(f"Chunk of {len(ids)} returned nothing readable; left in the backlog.")
+            # A chunk lost to a dropped connection does not count towards stopping.
+            if _wait_for_connection("annotating a chunk"):
+                continue
+            empty_in_a_row += 1
             if empty_in_a_row >= MAX_EMPTY_CHUNKS:
                 reason = f"stopped: {MAX_EMPTY_CHUNKS} chunks in a row returned nothing"
                 break
             continue
         empty_in_a_row = 0
-        remaining = backlog.complete(claim_id, ok_ids, fail_ids)
+        # Safe to repeat; a dropped connection is waited out.
+        remaining = network_wait.keep_trying(
+            lambda claim_id=claim_id, ok_ids=ok_ids, fail_ids=fail_ids: backlog.complete(
+                claim_id, ok_ids, fail_ids
+            ),
+            what="recording the finished chunk",
+        )
         last_chunk_at = backlog._now().isoformat()
         totals["chunks"] += 1
         totals["ok"] += len(ok_ids)

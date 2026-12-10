@@ -29,6 +29,11 @@ Readers take, per video, field and version, the newest row. A field a video
 still **needs** is one with no row at all for its current version; a failed
 row counts as done unless failures are retried (failures are recorded and kept
 apart from the coded fields' failures).
+
+A rows file is written to this machine's disk first (:func:`pending_folder`)
+and then stored, waiting out a dropped connection; it leaves the disk once it
+is stored. A file left there (the store kept failing, or the process was
+stopped) is stored by :func:`store_pending`, at the start of the next batch.
 """
 
 import functools
@@ -47,6 +52,7 @@ import pandas as pd
 import pyarrow as pa
 
 import fyp.core.data_io as data_io
+from fyp.core import network_wait
 from fyp.core.logging_setup import get_logger
 
 logger = get_logger(__name__)
@@ -57,6 +63,8 @@ SHARD_SUFFIX = ".parquet"
 RAW_FOLDER = "raw"
 # Where sent raw files wait in the "extracted" location until they are collected.
 SENT_FOLDER = "sent"
+# Rows files wait here, on this machine's disk, until they are stored.
+PENDING_FOLDER = "pending_rows"
 _INDEX_COLUMNS = ["item_id", "field", "extraction_version", "ok", "created_at"]
 
 
@@ -258,8 +266,68 @@ def _f16(values) -> bytes | None:
     return np.asarray(values, dtype=np.float32).astype(np.float16).tobytes()
 
 
+def pending_folder() -> str:
+    """Where rows files wait on this machine's disk until they are stored.
+
+    Beside the raw material when this machine keeps it in a folder of its own;
+    otherwise in the temporary folder.
+    """
+    import tempfile
+
+    where, folder = raw_place()
+    base = (
+        folder
+        if where == "disk" and folder
+        else os.path.join(tempfile.gettempdir(), "fyp_extracted")
+    )
+    return os.path.join(base, PENDING_FOLDER)
+
+
+def _store_file(name: str, df: pd.DataFrame | None = None) -> None:
+    """Store one rows file that waits on disk, then remove it from the disk.
+
+    Waits out a dropped connection (``network_wait.keep_trying``); raises when
+    storing keeps failing, and the file stays on disk.
+    """
+    path = os.path.join(pending_folder(), name)
+    if df is None:
+        df = pd.read_parquet(path)
+    network_wait.keep_trying(
+        lambda: data_io.save_parquet(df=df, storage_location=LOCATION, filename=name),
+        what=f"storing the extracted fields {name}",
+    )
+    os.unlink(path)
+
+
+def store_pending() -> int:
+    """Store the rows files left on this machine's disk by an earlier batch.
+
+    Returns:
+        How many were stored. One that cannot be stored stays (logged).
+    """
+    folder = pending_folder()
+    if not os.path.isdir(folder):
+        return 0
+    stored = 0
+    for name in sorted(os.listdir(folder)):
+        if not (name.startswith(SHARD_PREFIX) and name.endswith(SHARD_SUFFIX)):
+            continue
+        try:
+            _store_file(name)
+            stored += 1
+        except Exception as exc:
+            logger.error(f"[extraction] {name} is still waiting on this disk: {exc!r}")
+    if stored:
+        logger.info(f"[extraction] stored {stored} rows file(s) that waited on this disk")
+    return stored
+
+
 def write_rows(rows: list[dict]) -> str | None:
     """Add one batch's rows as a new file; returns its name (None when no rows).
+
+    The file is written to this machine's disk first (:func:`pending_folder`),
+    then stored, waiting out a dropped connection. When storing keeps failing
+    it raises, and the file stays on disk for :func:`store_pending`.
 
     Each row: ``item_id``, ``source_platform``, ``field``, ``tool``,
     ``extraction_version``, ``ok``, ``error``, ``seconds``, ``duration``,
@@ -309,15 +377,24 @@ def write_rows(rows: list[dict]) -> str | None:
     )
     stamp = created.strftime("%Y%m%dT%H%M%S")
     name = f"{SHARD_PREFIX}{stamp}_{uuid.uuid4().hex[:12]}{SHARD_SUFFIX}"
-    data_io.save_parquet(df=df, storage_location=LOCATION, filename=name)
+    folder = pending_folder()
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, name)
+    df.to_parquet(f"{path}.part")
+    os.replace(f"{path}.part", path)  # same folder, so never across file systems
+    _store_file(name, df)
     return name
 
 
-def list_shards() -> list[str]:
-    """The names of every rows file, oldest first."""
+def list_shards(strict: bool = False) -> list[str]:
+    """The names of every rows file, oldest first.
+
+    Args:
+        strict: Raise when the listing fails instead of reading it as empty.
+    """
     return sorted(
         name
-        for name in data_io.listdir(storage_location=LOCATION)
+        for name in data_io.listdir(storage_location=LOCATION, strict=strict)
         if name.startswith(SHARD_PREFIX) and name.endswith(SHARD_SUFFIX)
     )
 
@@ -327,10 +404,15 @@ _INDEX_CACHE: dict[str, pd.DataFrame] = {}
 _INDEX_LOCK = threading.Lock()
 
 
-def index(columns: list[str] | None = None) -> pd.DataFrame:
+def index(columns: list[str] | None = None, strict: bool = False) -> pd.DataFrame:
     """Every row's index columns (``item_id``, ``field``, ``extraction_version``,
-    ``ok``, ``created_at``), all files together."""
-    names = list_shards()
+    ``ok``, ``created_at``), all files together.
+
+    Args:
+        strict: Raise when the files cannot be listed instead of reading
+            that as no rows.
+    """
+    names = list_shards(strict=strict)
     with _INDEX_LOCK:
         for name in names:
             if name not in _INDEX_CACHE:
@@ -345,13 +427,17 @@ def index(columns: list[str] | None = None) -> pd.DataFrame:
     return df
 
 
-def needs(item_ids, fields: list[dict], retry_failed: bool = False) -> dict[str, list[str]]:
+def needs(
+    item_ids, fields: list[dict], retry_failed: bool = False, strict: bool = False
+) -> dict[str, list[str]]:
     """The fields each video still needs at their current versions.
 
     Args:
         item_ids: The videos.
         fields: The contract's extracted fields (``spec.extracted_fields``).
         retry_failed: Count a field that failed as still needed.
+        strict: Raise when the rows files cannot be listed, instead of
+            reading that as "every field is needed".
 
     Returns:
         ``{item_id: [field names]}`` for the videos that need any.
@@ -359,7 +445,7 @@ def needs(item_ids, fields: list[dict], retry_failed: bool = False) -> dict[str,
     ids = [str(i) for i in item_ids]
     if not ids or not fields:
         return {}
-    df = index()
+    df = index(strict=strict)
     current = {f["name"]: f["version"] for f in fields}
     df = df[df["item_id"].isin(set(ids))]
     df = df[df["field"].map(current) == df["extraction_version"]]

@@ -22,7 +22,9 @@ def store(tmp_path, monkeypatch):
 
     monkeypatch.setattr(data_io, "resolve_paths", _resolve)
     # No status table in these tests: every listed id counts as eligible.
-    monkeypatch.setattr(backlog, "eligible_ids", lambda ids=None, retry_ids=(): list(ids or []))
+    monkeypatch.setattr(
+        backlog, "eligible_ids", lambda ids=None, retry_ids=(), **_: list(ids or [])
+    )
     return tmp_path
 
 
@@ -83,7 +85,7 @@ def test_ids_that_no_longer_need_annotating_are_dropped(store, monkeypatch):
     ids = _ids(5)
     backlog.set_backlog(ids)
     monkeypatch.setattr(
-        backlog, "eligible_ids", lambda c=None, retry_ids=(): [i for i in c if i != ids[1]]
+        backlog, "eligible_ids", lambda c=None, retry_ids=(), **_: [i for i in c if i != ids[1]]
     )
     c = backlog.claim(3)
     assert c["items"] == [ids[0], ids[2], ids[3]] and c["dropped"] == [ids[1]]
@@ -220,7 +222,9 @@ def test_failed_ids_are_listed_again_only_on_request(store, monkeypatch):
     monkeypatch.setattr(
         backlog,
         "eligible_ids",
-        lambda ids=None, retry_ids=(): (seen.setdefault("retry", list(retry_ids)), list(ids))[1],
+        lambda ids=None, retry_ids=(), **_: (seen.setdefault("retry", list(retry_ids)), list(ids))[
+            1
+        ],
     )
     assert backlog.retry_failed() == 2
     state = backlog.load_backlog()
@@ -311,6 +315,6 @@ def test_a_study_names_the_videos_its_collections_viewed(monkeypatch):
     # Every collection, then every annotatable video: viewed ones by recency, the rest after.
     assert backlog.viewed_item_ids() == ["1", "2", "3"] and seen["filters"] is None
     monkeypatch.setattr(
-        backlog, "eligible_ids", lambda ids=None, retry_ids=(): ["7", "3", "1", "8"]
+        backlog, "eligible_ids", lambda ids=None, retry_ids=(), **_: ["7", "3", "1", "8"]
     )
     assert backlog.all_eligible_by_recent_viewing() == ["1", "3", "7", "8"]

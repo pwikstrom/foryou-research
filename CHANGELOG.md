@@ -261,6 +261,24 @@ public version. Entries below describe the Hub as it stands at that release.
 
 ### Fixed
 
+- **A dropped connection no longer fails videos on the second machine.** A
+  lookup that could not reach the bucket read as "media not found" and was
+  remembered, so a Wi-Fi drop during annotation marked videos failed for good
+  (two pilot videos on 2026-11-30); a claim that could not read enrichment
+  status took up to 4,000 videos out of the backlog; a chunk whose results
+  could not be saved was lost; and extracted fields that could not be stored
+  were dropped. Now the backlog annotator waits for the connection and tries
+  again: a video that still cannot be fetched stays in the backlog with no
+  row, the wait does not count towards a video's time limit, results and
+  extracted fields are held until they can be saved (extracted fields on the
+  machine's disk first), and a claim that cannot read drops nothing
+  (`fyp/core/network_wait.py`, decision 0032). The model copies load their
+  model without the network once it is on the disk.
+- **A local scrape drain waits out an outage however long it lasts.** It gave
+  up after 30 minutes and stopped the drain; the drops of 2026-12-10 lasted 30
+  to 33 minutes. `[misc] scraper_offline_max_wait_seconds` still sets a limit
+  (Cloud Run keeps 120 s), and every local batch now holds before its bucket
+  writes while offline.
 - **A video's annotation time limit runs from when it starts.** It ran from
   when the whole batch was handed over, so in a slow stretch the last videos
   of a batch were recorded as timed out before they had begun (43 of the

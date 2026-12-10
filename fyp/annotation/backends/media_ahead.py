@@ -13,6 +13,12 @@ nothing changes: every video is downloaded when it is needed, as before.
 A video taken from the folder is renamed first, so two takers can never share
 one file, and removed once it has been read. The prefetcher removes whatever is
 left of its videos when it stops, so the folder does not grow.
+
+A video that is not in the bucket is told apart from one that could not be
+fetched (the connection dropped, or the bucket failed to answer): the first
+gives ``(None, None)``, the second :class:`MediaUnavailable`, after
+:func:`fetch` has waited out the outage and tried again. A video that could
+not be fetched has not failed; it is tried again later.
 """
 
 import os
@@ -20,6 +26,7 @@ import re
 import tempfile
 import threading
 
+from fyp.core import network_wait
 from fyp.core.fyp_config import get_config
 from fyp.core.logging_setup import get_logger
 
@@ -31,6 +38,34 @@ DEFAULT_AHEAD = 16
 DEFAULT_WORKERS = 3
 _PART = ".part"
 _TAKEN = ".taken-"
+# The finish reason of an annotation row whose video could not be fetched. Such
+# a row is not a failure: the annotation pass leaves the video listed.
+UNAVAILABLE_FINISH_REASON = "DNF - media unavailable"
+
+
+class MediaUnavailable(RuntimeError):
+    """A video could not be fetched: the bucket was not reached, or the download broke.
+
+    Not the same as a video that is not in the bucket. The video has not
+    failed and should be tried again later.
+    """
+
+
+def _not_found(exc: BaseException) -> bool:
+    try:
+        from google.api_core import exceptions as gexc
+    except ImportError:
+        return False
+    return isinstance(exc, gexc.NotFound)
+
+
+def _lookup(item_id: str, platform: str | None):
+    from fyp.core import media_paths
+
+    try:
+        return media_paths.resolve_media(str(item_id), platform=platform, strict=True)
+    except media_paths.MediaLookupError as exc:
+        raise MediaUnavailable(str(exc)) from exc
 
 
 def folder() -> str | None:
@@ -53,10 +88,12 @@ def download(item_id: str, platform: str | None, dest: str) -> bool:
     Returns:
         True when the file was written; False when the video is not in the
         bucket (or is a local file, which needs no download).
-    """
-    from fyp.core import media_paths
 
-    resolved = media_paths.resolve_media(str(item_id), platform=platform)
+    Raises:
+        MediaUnavailable: When the bucket could not be asked, or the download
+            broke off (nothing is left at ``dest``).
+    """
+    resolved = _lookup(item_id, platform)
     if resolved is None or resolved["kind"] != "gcs":
         return False
     bucket = get_config()["data_io"].get("bucket")
@@ -66,10 +103,11 @@ def download(item_id: str, platform: str | None, dest: str) -> bool:
         bucket.blob(resolved["blob_name"]).download_to_filename(dest)
         return True
     except Exception as exc:
-        logger.warning(f"media download failed for {resolved['blob_name']}: {exc!r}")
         if os.path.exists(dest):
             os.unlink(dest)
-        return False
+        if _not_found(exc):
+            return False  # removed since it was looked up
+        raise MediaUnavailable(f"download of {resolved['blob_name']} failed: {exc!r}") from exc
 
 
 def take(item_id: str, platform: str | None):
@@ -97,7 +135,7 @@ def take(item_id: str, platform: str | None):
     return mine, _cleanup
 
 
-def fetch(item_id: str, platform: str | None):
+def fetch(item_id: str, platform: str | None, wait: bool = True):
     """The video as a local file: fetched ahead, a local file, or downloaded now.
 
     A video waiting in the ahead folder is taken from there; otherwise a local
@@ -105,18 +143,39 @@ def fetch(item_id: str, platform: str | None):
     a temporary file. GCS media has no ``gcs_paths`` location entry (unlike data
     and cache locations), so the blob is downloaded through the bucket handle.
 
+    Args:
+        item_id: The video.
+        platform: Its platform (None = the default).
+        wait: When the bucket cannot be reached, wait for the connection and
+            try again (``network_wait.keep_trying``) before giving up. False
+            gives up at once: for a model copy, whose time limit runs while it
+            waits; the process that started it waits instead.
+
     Returns:
         ``(path, cleanup)``. ``cleanup`` removes the file once it has been
         read; it is None for a genuinely local file. ``(None, None)`` when the
         video exists nowhere.
-    """
-    from fyp.core import media_paths
 
+    Raises:
+        MediaUnavailable: When the video could not be fetched (the bucket was
+            not reached, or the download broke off).
+    """
     ahead, ahead_cleanup = take(item_id, platform)
     if ahead is not None:
         return ahead, ahead_cleanup
+    if not wait:
+        return _fetch_now(item_id, platform)
+    return network_wait.keep_trying(
+        lambda: _fetch_now(item_id, platform),
+        what=f"fetching video {item_id}",
+        retry_on=(MediaUnavailable,),
+        always=True,
+    )
 
-    resolved = media_paths.resolve_media(item_id, platform=platform)
+
+def _fetch_now(item_id: str, platform: str | None):
+    """One try of :func:`fetch` (without the ahead folder)."""
+    resolved = _lookup(item_id, platform)
     if resolved is None:
         return None, None
     if resolved["kind"] == "local":
@@ -129,11 +188,12 @@ def fetch(item_id: str, platform: str | None):
     os.close(fd)
     try:
         bucket.blob(resolved["blob_name"]).download_to_filename(tmp)
-    except Exception as e:
-        logger.warning(f"media download failed for {resolved['blob_name']}: {e!r}")
+    except Exception as exc:
         if os.path.exists(tmp):
             os.unlink(tmp)
-        return None, None
+        if _not_found(exc):
+            return None, None  # removed since it was looked up
+        raise MediaUnavailable(f"download of {resolved['blob_name']} failed: {exc!r}") from exc
 
     def _cleanup():
         if os.path.exists(tmp):
@@ -157,7 +217,10 @@ class Prefetcher:
         ahead: The most videos waiting in the folder at once.
         workers: Downloads at the same time.
         fetch: ``(item_id, platform, dest) -> bool``; :func:`download` by default
-            (injected in tests).
+            (injected in tests). It raises :class:`MediaUnavailable` when the
+            video could not be fetched: while the machine is offline the
+            prefetcher waits for the connection and tries that video again;
+            while it is online it leaves the video to the model's own fetch.
     """
 
     def __init__(
@@ -206,7 +269,11 @@ class Prefetcher:
             item_id = self._claim_next()
             if item_id is None or self._stop.is_set():
                 return
-            dest = self._path(item_id)
+            self._fetch_one(item_id)
+
+    def _fetch_one(self, item_id: str) -> None:
+        dest = self._path(item_id)
+        while not self._stop.is_set():
             fd, part = tempfile.mkstemp(prefix=os.path.basename(dest), suffix=_PART, dir=self._dir)
             os.close(fd)
             try:
@@ -218,8 +285,20 @@ class Prefetcher:
                 elif not ok:
                     with self._lock:
                         self.missing += 1
+                return
+            except MediaUnavailable as exc:
+                # Offline: wait (stopping with the prefetcher) and fetch this
+                # video again. Online: leave it to the model's own fetch.
+                if network_wait.is_online():
+                    logger.warning(f"fetching {item_id} ahead failed: {exc}")
+                    return
+                if not network_wait.wait_until_online(
+                    "fetching videos ahead", stop_event=self._stop
+                ):
+                    return
             except Exception as exc:
                 logger.warning(f"fetching {item_id} ahead failed: {exc!r}")
+                return
             finally:
                 if os.path.exists(part):
                     os.unlink(part)

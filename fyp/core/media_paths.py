@@ -12,7 +12,10 @@ single owner of that layout and of the reader-side resolution order:
 4. other registered platforms' subpaths (when the platform is unknown).
 
 Resolutions are cached (bounded) so repeated probes for the same item — e.g.
-the viewer's HTTP Range requests — do not re-hit GCS.
+the viewer's HTTP Range requests — do not re-hit GCS. Only answers are cached:
+a lookup the bucket could not answer (the connection dropped) is not, so the
+next one asks again, and a caller that must tell "not there" from "could not
+ask" passes ``strict=True`` and gets :class:`MediaLookupError` for the latter.
 """
 
 import os
@@ -23,6 +26,14 @@ from fyp.core.runtime import cf as _cf
 _RESOLVE_CACHE: dict[tuple, dict | None] = {}
 _RESOLVE_CACHE_LOCK = threading.Lock()
 _RESOLVE_CACHE_MAX = 512
+
+
+class MediaLookupError(RuntimeError):
+    """The bucket could not be asked whether a media object exists.
+
+    Not the same as an object that does not exist: the connection dropped or
+    the bucket failed to answer, and the same lookup may work a minute later.
+    """
 
 
 def _registered_platforms() -> list[str]:
@@ -85,15 +96,19 @@ def _gcs_stat(blob_name: str) -> int | None:
     A single metadata GET both verifies existence and fetches the size, so
     callers (the viewer's Range handler) need no follow-up ``exists()`` /
     ``reload()`` round-trips.
+
+    Raises:
+        MediaLookupError: When the bucket could not be asked (``get_blob``
+            itself answers a missing object with ``None``).
     """
     bucket = _cf()["data_io"].get("bucket")
     if bucket is None:
         return None
     try:
         blob = bucket.get_blob(blob_name)
-        return None if blob is None else blob.size
-    except Exception:
-        return None
+    except Exception as exc:
+        raise MediaLookupError(f"could not look up {blob_name}: {exc!r}") from exc
+    return None if blob is None else blob.size
 
 
 def resolve_media(
@@ -101,6 +116,7 @@ def resolve_media(
     platform: str | None = None,
     storage_link: str | None = None,
     check_exists: bool = True,
+    strict: bool = False,
 ) -> dict | None:
     """Locate one item's media object across the platform/legacy layouts.
 
@@ -110,12 +126,18 @@ def resolve_media(
         storage_link: The row's stored link, preferred over probing when valid.
         check_exists: Verify existence before returning (set ``False`` only
             when the caller handles missing files itself).
+        strict: Raise :class:`MediaLookupError` when the bucket could not be
+            asked, instead of returning ``None`` as for a missing object.
 
     Returns:
         ``{"kind": "gcs", "bucket_name": ..., "blob_name": ...}`` or
         ``{"kind": "local", "path": ...}``, or ``None`` when nothing resolves.
         When ``check_exists`` verified the object, a ``"size"`` key carries its
         byte size so callers can serve Range requests without re-stat'ing.
+
+    Raises:
+        MediaLookupError: With ``strict``, when the bucket could not be asked.
+            Such a lookup is never cached.
     """
     fyp_cf = _cf()
     use_gcs = fyp_cf["data_io"]["use_gcs_for_media"]
@@ -125,6 +147,30 @@ def resolve_media(
         if check_exists and cache_key in _RESOLVE_CACHE:
             return _RESOLVE_CACHE[cache_key]
 
+    try:
+        resolved = _resolve(item_id, platform, storage_link, check_exists, use_gcs)
+    except MediaLookupError:
+        if strict:
+            raise
+        return None
+
+    if check_exists:
+        with _RESOLVE_CACHE_LOCK:
+            if len(_RESOLVE_CACHE) >= _RESOLVE_CACHE_MAX:
+                _RESOLVE_CACHE.clear()
+            _RESOLVE_CACHE[cache_key] = resolved
+    return resolved
+
+
+def _resolve(
+    item_id: str,
+    platform: str | None,
+    storage_link: str | None,
+    check_exists: bool,
+    use_gcs: bool,
+) -> dict | None:
+    """The uncached lookup behind :func:`resolve_media` (may raise MediaLookupError)."""
+    fyp_cf = _cf()
     resolved: dict | None = None
 
     linked = _parse_storage_link(storage_link or "")
@@ -167,12 +213,6 @@ def resolve_media(
                 if os.path.exists(path):
                     resolved = {"kind": "local", "path": path, "size": os.path.getsize(path)}
                     break
-
-    if check_exists:
-        with _RESOLVE_CACHE_LOCK:
-            if len(_RESOLVE_CACHE) >= _RESOLVE_CACHE_MAX:
-                _RESOLVE_CACHE.clear()
-            _RESOLVE_CACHE[cache_key] = resolved
     return resolved
 
 

@@ -388,7 +388,16 @@ class QwenLocalBackend(AnnotationBackend):
             if media_path:
                 local_video, cleanup_video = media_path, None
             else:
-                local_video, cleanup_video = _fetch_media(item_id, platform)
+                try:
+                    local_video, cleanup_video = _fetch_media(item_id, platform)
+                except media_ahead.MediaUnavailable as exc:
+                    # Not a failure of this video: the annotation pass leaves
+                    # it listed, to be tried again.
+                    row["error"] = (
+                        f"media could not be fetched for {platform or '?'}/{item_id}: {exc}"[:500]
+                    )
+                    row["finish_reason"] = media_ahead.UNAVAILABLE_FINISH_REASON
+                    return row
             if local_video is None:
                 row["error"] = f"media not found for {platform or '?'}/{item_id}"
                 row["finish_reason"] = "DNF - media not found"
@@ -465,14 +474,26 @@ def _default_platform() -> str:
     return scrape_queues.default_platform()
 
 
-def _fetch_media(item_id: str, platform: str | None):
+def _fetch_media(item_id: str, platform: str | None, wait: bool | None = None):
     """The item's video as a local file (see ``media_ahead.fetch``).
+
+    Args:
+        item_id: The item.
+        platform: Its platform.
+        wait: Wait out a dropped connection before giving up. By default yes,
+            except in a model copy: its time limit runs while it waits, so it
+            gives up at once and the process that started it waits instead.
 
     Returns:
         ``(path, cleanup)``, or ``(None, None)`` when the media does not exist
         anywhere.
+
+    Raises:
+        media_ahead.MediaUnavailable: When it could not be fetched.
     """
-    return media_ahead.fetch(item_id, platform)
+    if wait is None:
+        wait = not qwen_copies.is_child()
+    return media_ahead.fetch(item_id, platform, wait=wait)
 
 
 def _probe_duration(path: str) -> float | None:

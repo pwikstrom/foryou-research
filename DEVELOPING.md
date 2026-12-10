@@ -718,6 +718,21 @@ downloaded as before. Each video's time limit runs from when its own
 annotation starts, not from when its chunk was handed over, so a slow stretch
 in a large chunk no longer cuts off the chunk's last videos.
 
+**A dropped connection.** The machine may be on Wi-Fi; `run` waits out a drop
+of any length and carries on by itself
+([decision 0032](docs/decisions/0032-a-dropped-connection-is-never-an-answer.md),
+`fyp/core/network_wait.py`). A video it cannot fetch waits for the connection
+and is tried again; if it still cannot be fetched it gets no row and stays in
+the backlog, and only a video that is not in the bucket fails. The wait does
+not count towards a video's time limit. A chunk's results, the record of a
+finished chunk and the extracted fields wait for the connection before they
+are saved; extracted fields are written to the machine's disk first
+(`pending_rows` beside the raw folder) and stored from there. A claim that
+cannot read the backlog or enrichment status drops nothing and claims again
+once it can. The log shows `[network] Offline ...` and `Connection back`
+lines. The model copies load their model without the network once it is on
+the disk.
+
 **Weekly drift check.** With a drift folder set, `run` annotates a fixed set of
 videos again once a week, between chunks, and compares the answers with the
 first run (`web_interface/services/backlog_drift.py`). The local model answers

@@ -21,6 +21,7 @@ import fyp.annotation.annotation_versioning as annotation_versioning
 import fyp.core.data_io as data_io
 import fyp.core.gemini_client as gemini_client
 import fyp.core.media_paths as media_paths
+import fyp.core.network_wait as network_wait
 import fyp.core.utils as fyp_utils
 import fyp.scrape.scrape_queues as scrape_queues
 from fyp.annotation.annotation_schema import (
@@ -424,6 +425,10 @@ GEMINI_PER_CALL_SECONDS = 180
 LOCAL_PER_CALL_SECONDS = 600
 
 
+# The result of a video whose file could not be fetched (see call_machine_threads).
+_UNAVAILABLE = object()
+
+
 def call_machine_threads(
     interesting_videos=None,
     max_workers=50,
@@ -449,6 +454,11 @@ def call_machine_threads(
             same file, at the same time.
         code_ids: The videos whose coded fields are wanted; None = all. A video
             outside it only gets its extracted fields and has no row here.
+
+    A video whose file could not be fetched (the connection dropped and did
+    not come back in time, or the bucket kept failing) has no row either, nor
+    extracted fields: it has not failed and is annotated on a later pass. Time
+    spent waiting for the connection does not count towards the deadlines.
     """
 
     if notebook_mode:
@@ -478,9 +488,20 @@ def call_machine_threads(
     # but a pool of ``max_workers`` threads starts the later ones only as
     # earlier ones finish, so an item's time limit runs from here.
     start_times: dict[int, float] = {}
+    # The offline clock (network_wait.offline_seconds) when each item began:
+    # time spent waiting for a dropped connection is left out of its limit.
+    offline_at_start: dict[int, float] = {}
+    batch_offline_at_start = network_wait.offline_seconds()
+    # A model that reads a local file gets it from the worker below, so this
+    # process waits out a dropped connection, where the deadlines can see it
+    # (a model copy's own time limit would run through the wait).
+    file_for_model = (
+        backend is not None and not dry_run and getattr(backend, "accepts_media_path", False)
+    )
 
     def worker(idx_video):
         idx, video = idx_video
+        offline_at_start[idx] = network_wait.offline_seconds()
         start_times[idx] = time.time()
 
         # Stagger the first wave of requests: a burst of simultaneous calls to
@@ -491,14 +512,23 @@ def call_machine_threads(
 
         platform = (platform_by_id or {}).get(str(video))
         code = code_ids is None or str(video) in code_ids
-        if extraction is not None and not dry_run and extraction.fields_for(video):
+        extract = extraction is not None and not dry_run and bool(extraction.fields_for(video))
+        if extract or (code and file_for_model):
             # One fetch for both parts: the tools work on the file while the
             # model codes the video, and the file goes when both are done.
-            media_path, cleanup = media_ahead.fetch(str(video), platform)
             try:
-                job = extraction.submit(video, platform, media_path)
+                media_path, cleanup = media_ahead.fetch(str(video), platform)
+            except media_ahead.MediaUnavailable as exc:
+                logger.warning(
+                    f"[machine] {video}: the video could not be fetched ({exc}); "
+                    f"it is left for a later pass."
+                )
+                return idx, _UNAVAILABLE
+            try:
+                job = extraction.submit(video, platform, media_path) if extract else None
                 rr = _code(video, platform, media_path) if code else None
-                job.result()
+                if job is not None:
+                    job.result()
             finally:
                 if cleanup is not None:
                     cleanup()
@@ -539,6 +569,8 @@ def call_machine_threads(
     def _annotation_ok(fut):
         try:
             _, rr = fut.result()
+            if rr is _UNAVAILABLE:
+                return False
             if rr is None:
                 return True  # extracted fields only: nothing was coded
             return (
@@ -611,6 +643,11 @@ def call_machine_threads(
         wait_start = time.time()
         outstanding = set(range(len(futures)))
         timed_out = []
+
+        def _offline_since(i):
+            """Seconds the connection was down since item ``i`` began (or the batch did)."""
+            return network_wait.offline_seconds() - offline_at_start.get(i, batch_offline_at_start)
+
         while outstanding:
             now = time.time()
             for i in list(outstanding):
@@ -619,14 +656,18 @@ def call_machine_threads(
                     idx, res = fut.result()
                     results_by_index[idx] = res
                     outstanding.discard(i)
-                elif i in start_times and now - start_times[i] > per_item_deadline:
+                elif (
+                    i in start_times
+                    and now - start_times[i] - _offline_since(i) > per_item_deadline
+                ):
                     # Blew its per-item deadline — stop waiting; the DNF block
                     # below records it and shutdown(cancel_futures) abandons it.
                     timed_out.append(i)
                     outstanding.discard(i)
             if not outstanding:
                 break
-            if time.time() - wait_start > batch_deadline:
+            batch_offline = network_wait.offline_seconds() - batch_offline_at_start
+            if time.time() - wait_start - batch_offline > batch_deadline:
                 logger.warning(
                     f"[machine] Absolute batch deadline of {batch_deadline}s "
                     f"exceeded; {len(outstanding)} worker(s) still running."
@@ -646,6 +687,10 @@ def call_machine_threads(
         for i in range(len(futures)):
             if i in results_by_index:
                 continue
+            if _offline_since(i) > 0:
+                # The connection dropped while it ran: not this video's fault.
+                results_by_index[i] = _UNAVAILABLE
+                continue
             results_by_index[i] = {
                 "item_id": interesting_videos[i],
                 "error": f"worker did not complete within its {int(per_item_deadline)}s deadline",
@@ -663,8 +708,26 @@ def call_machine_threads(
         # Don't wait for stuck worker threads — they'll be killed at process exit
         ex.shutdown(wait=False, cancel_futures=True)
 
+    # Videos whose file could not be fetched have no row: they have not failed
+    # and stay listed for a later pass.
+    unavailable = [
+        interesting_videos[i]
+        for i, r in results_by_index.items()
+        if r is _UNAVAILABLE
+        or (isinstance(r, dict) and r.get("finish_reason") == media_ahead.UNAVAILABLE_FINISH_REASON)
+    ]
+    if unavailable:
+        logger.warning(
+            f"[machine] {len(unavailable)} video(s) could not be fetched and are left for a "
+            f"later pass: {unavailable[:5]}" + (" ..." if len(unavailable) > 5 else "")
+        )
     # Videos that only had their extracted fields made have no coded row.
-    results_by_index = {i: r for i, r in results_by_index.items() if r is not None}
+    left = set(unavailable)
+    results_by_index = {
+        i: r
+        for i, r in results_by_index.items()
+        if r is not None and interesting_videos[i] not in left
+    }
 
     if verbose:
         logger.info(f"Items processed: {len(results_by_index)}")
@@ -679,11 +742,15 @@ def call_machine_threads(
         # a file's origin is readable from the listing.
         filename = f"{_machine_annotations_label()}_{fine_ts}{machine_file_suffix()}.json"
 
-        data_io.save_json(
-            data=results_by_index,
-            storage_location="machine_annotations_raw",
-            filename=filename,
-            verbose=verbose,
+        # A dropped connection is waited out: these rows are hours of work.
+        network_wait.keep_trying(
+            lambda: data_io.save_json(
+                data=results_by_index,
+                storage_location="machine_annotations_raw",
+                filename=filename,
+                verbose=verbose,
+            ),
+            what=f"saving the raw annotations {filename}",
         )
         if verbose:
             logger.info(f"Saved raw machine annotations to '{filename}'")

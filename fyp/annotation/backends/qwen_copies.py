@@ -49,13 +49,46 @@ def is_child() -> bool:
     return os.environ.get(CHILD_ENV) == "1"
 
 
-def _child_env(address: str, key: str) -> dict[str, str]:
-    """Environment for a copy: same config file and same code tree as the parent."""
+def _models_on_disk(model_ids) -> bool:
+    """Whether every model is already in the local Hugging Face cache (or a folder).
+
+    Then a copy can load them without the network, and is told so: without
+    ``HF_HUB_OFFLINE`` the loader asks the Hub for the latest files first,
+    which stalls a copy restarted while the connection is down until its
+    start time runs out.
+    """
+    try:
+        from huggingface_hub import snapshot_download
+    except ImportError:
+        return False
+    for model_id in model_ids:
+        if not model_id:
+            continue
+        if os.path.isdir(os.path.expanduser(str(model_id))):
+            continue
+        try:
+            snapshot_download(str(model_id), local_files_only=True)
+        except Exception:
+            return False
+    return True
+
+
+def _child_env(address: str, key: str, model_ids=()) -> dict[str, str]:
+    """Environment for a copy: same config file and same code tree as the parent.
+
+    Args:
+        address: The parent's socket.
+        key: The socket's key.
+        model_ids: The models the copy loads; when all are on this disk the
+            copy loads them without the network (``HF_HUB_OFFLINE``).
+    """
     import fyp
     from fyp.core.fyp_config import PROJECT_ROOT, active_config_path
 
     env = os.environ.copy()
     env[CHILD_ENV] = "1"
+    if model_ids and _models_on_disk(model_ids):
+        env["HF_HUB_OFFLINE"] = "1"
     env[_ADDRESS_ENV] = address
     env[_KEY_ENV] = key
     env["FYP_CONFIG_PATH"] = active_config_path()
@@ -81,9 +114,10 @@ class _Copy:
         key = os.urandom(16).hex()
         listener = Listener(family="AF_UNIX", authkey=key.encode())
         try:
+            models = (self._overrides.get("model_id"), self._overrides.get("speech_model"))
             self._proc = subprocess.Popen(
                 [sys.executable, "-m", "fyp.annotation.backends.qwen_copies"],
-                env=_child_env(listener.address, key),
+                env=_child_env(listener.address, key, model_ids=[m for m in models if m]),
                 stdin=subprocess.DEVNULL,
             )
             # accept() has no timeout of its own, so it runs in a helper

@@ -55,7 +55,7 @@ def test_finished_videos_are_not_listed_again_while_their_results_wait(store, mo
 
     ids = [f"70000000000000{i:05d}" for i in range(6)]
     # Enrichment status knows nothing of the waiting results: all six look unannotated.
-    monkeypatch.setattr(ce, "load_status", lambda item_ids=None: pd.DataFrame(index=ids))
+    monkeypatch.setattr(ce, "load_status", lambda item_ids=None, **_: pd.DataFrame(index=ids))
     monkeypatch.setattr(
         ce, "annotation_eligible", lambda candidates, status, retry_failed=False: list(candidates)
     )

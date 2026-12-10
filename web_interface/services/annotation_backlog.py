@@ -30,6 +30,10 @@ The backlog gives way to the hosted Hub. A claim skips ids that are queued for
 or in flight with the hosted annotator, and drops ids that enrichment status
 shows as annotated since they were listed. Where both still annotate a video,
 the views show the other annotator's row (``annotation_versioning.newest_row_mask``).
+
+A claim reads every file it depends on strictly: a file that cannot be read
+(the connection dropped) raises :class:`BacklogUnreadable` rather than being
+read as empty, which would drop every id in reach as "no longer needed".
 """
 
 import getpass
@@ -73,10 +77,16 @@ def _age_s(stamp, now: datetime | None = None) -> float | None:
         return None
 
 
-def _load(filename: str):
+class BacklogUnreadable(RuntimeError):
+    """A file a claim depends on could not be read (not the same as: it is empty)."""
+
+
+def _load(filename: str, strict: bool = False):
     try:
         return data_io.load_json_optional(storage_location=LOCATION, filename=filename)
     except Exception as exc:
+        if strict:
+            raise BacklogUnreadable(f"could not read {filename}: {exc!r}") from exc
         logger.warning(f"[BACKLOG] could not read {filename}: {exc}")
         return None
 
@@ -110,10 +120,12 @@ def _ordered(lanes: dict) -> list[str]:
     return list(dict.fromkeys(i for lane in LANES for i in lanes[lane]))
 
 
-def load_backlog() -> dict:
+def load_backlog(strict: bool = False) -> dict:
     """The backlog: ``lanes`` (ids per lane), ``items`` (all ids in the order they
-    are taken), ``failed``, ``retry`` (failed ids being tried again) and ``paused``."""
-    backlog = _norm(_load(BACKLOG_FILENAME))
+    are taken), ``failed``, ``retry`` (failed ids being tried again) and ``paused``.
+
+    ``strict`` raises :class:`BacklogUnreadable` when the file cannot be read."""
+    backlog = _norm(_load(BACKLOG_FILENAME, strict=strict))
     return {**backlog, "items": _ordered(backlog["lanes"])}
 
 
@@ -132,13 +144,17 @@ def _update(change) -> dict:
     return result["backlog"]
 
 
-def eligible_ids(item_ids=None, retry_ids=()) -> list[str]:
+def eligible_ids(item_ids=None, retry_ids=(), strict: bool = False) -> list[str]:
     """Ids that may be annotated, by the Hub's one eligibility rule.
 
     Args:
         item_ids: Candidates in the order to keep; ``None`` means every item
             in enrichment status, in its stored order.
         retry_ids: Candidates whose earlier failed annotation is to be ignored.
+        strict: Raise :class:`BacklogUnreadable` when enrichment status, the
+            done record or the extracted fields cannot be read, instead of
+            reading that as "nothing is eligible" (the claim drops what is
+            not eligible).
 
     Returns:
         The eligible ids (scraped, media downloaded, not annotated, and not
@@ -149,7 +165,10 @@ def eligible_ids(item_ids=None, retry_ids=()) -> list[str]:
     """
     from web_interface.services import collection_enrichment as ce
 
-    status = ce.load_status(item_ids)
+    try:
+        status = ce.load_status(item_ids, strict=strict)
+    except Exception as exc:
+        raise BacklogUnreadable(f"could not read enrichment status: {exc!r}") from exc
     if status is None:
         return []
     candidates = list(status.index.astype(str)) if item_ids is None else [str(i) for i in item_ids]
@@ -159,17 +178,18 @@ def eligible_ids(item_ids=None, retry_ids=()) -> list[str]:
         keep |= set(ce.annotation_eligible(again, status, retry_failed=True))
     # Videos a worker has already finished, whose results have not joined the
     # dataset yet: done ones are never listed again, failed ones only on a retry.
-    done = done_ids()
+    done = done_ids(strict=strict)
     keep -= done["ok"] | (done["fail"] - set(again))
-    keep |= _missing_extracted_fields(candidates, status)
+    keep |= _missing_extracted_fields(candidates, status, strict=strict)
     return [i for i in candidates if i in keep]
 
 
-def _missing_extracted_fields(candidates, status) -> set[str]:
+def _missing_extracted_fields(candidates, status, strict: bool = False) -> set[str]:
     """Annotatable videos that lack extracted fields (when this machine makes them).
 
     Only videos that can be annotated at all (scraped, media downloaded) count;
-    whether their coded part is done does not matter here.
+    whether their coded part is done does not matter here. ``strict`` raises
+    :class:`BacklogUnreadable` when the rows files cannot be listed.
     """
     from fyp.annotation.extraction import annotation_pass, spec, store
 
@@ -192,24 +212,34 @@ def _missing_extracted_fields(candidates, status) -> set[str]:
     usable = set(candidates) & _flag("scraped_ok")
     if "video_downloaded" in status.columns:
         usable &= _flag("video_downloaded")
-    return set(store.needs(sorted(usable), fields))
+    try:
+        return set(store.needs(sorted(usable), fields, strict=strict))
+    except Exception as exc:
+        if not strict:
+            raise
+        raise BacklogUnreadable(f"could not read the extracted fields: {exc!r}") from exc
 
 
-def needing_coding(item_ids) -> set[str]:
+def needing_coding(item_ids, strict: bool = False) -> set[str]:
     """Of these videos, the ones whose coded fields are still wanted.
 
     A video's coding is settled once enrichment status shows it annotated or
     failed, or a worker has finished or failed it; a failure is unsettled again
     when the video is listed for a retry. The other videos in a claim are there
-    only for their extracted fields.
+    only for their extracted fields. ``strict`` raises
+    :class:`BacklogUnreadable` when a file cannot be read, instead of reading
+    it as empty (which codes settled videos again).
     """
     from web_interface.services import collection_enrichment as ce
 
     ids = [str(i) for i in item_ids]
-    retry = {str(i) for i in load_backlog()["retry"]}
-    done = done_ids()
+    retry = {str(i) for i in load_backlog(strict=strict)["retry"]}
+    done = done_ids(strict=strict)
     settled = set(done["ok"]) | (set(done["fail"]) - retry)
-    status = ce.load_status(ids)
+    try:
+        status = ce.load_status(ids, strict=strict)
+    except Exception as exc:
+        raise BacklogUnreadable(f"could not read enrichment status: {exc!r}") from exc
     if status is not None:
         for name, retried in (("annotated_ok", False), ("annotated_fail", True)):
             if name in status.columns:
@@ -219,9 +249,9 @@ def needing_coding(item_ids) -> set[str]:
     return {i for i in ids if i not in settled}
 
 
-def done_ids() -> dict:
+def done_ids(strict: bool = False) -> dict:
     """What the workers have finished so far: ``{"ok": set, "fail": set}`` of ids."""
-    data = _load(DONE_FILENAME)
+    data = _load(DONE_FILENAME, strict=strict)
     data = data if isinstance(data, dict) else {}
     return {
         "ok": {str(i) for i in data.get("ok") or []},
@@ -469,24 +499,24 @@ def _fresh_claims(claims_doc, now: datetime | None = None) -> dict:
     return out
 
 
-def claimed_ids(now: datetime | None = None) -> set[str]:
+def claimed_ids(now: datetime | None = None, strict: bool = False) -> set[str]:
     """Ids held by a claim whose heartbeat is fresh."""
     return {
         str(i)
-        for claim in _fresh_claims(_load(CLAIMS_FILENAME), now).values()
+        for claim in _fresh_claims(_load(CLAIMS_FILENAME, strict=strict), now).values()
         for i in claim["items"]
     }
 
 
-def hosted_annotator_ids() -> set[str]:
+def hosted_annotator_ids(strict: bool = False) -> set[str]:
     """Ids the hosted annotator has queued or in flight (the backlog gives way)."""
     from web_interface.services import collection_enrichment as ce
 
     ids: set[str] = set()
-    queue = _load(ce.ANNOTATE_QUEUE_FILENAME)
+    queue = _load(ce.ANNOTATE_QUEUE_FILENAME, strict=strict)
     if isinstance(queue, list):
         ids.update(str(i) for i in queue)
-    state = _load("annotate_batch_job.json")
+    state = _load("annotate_batch_job.json", strict=strict)
     if isinstance(state, dict):
         jobs = state.get("jobs")
         if isinstance(jobs, list):
@@ -516,17 +546,22 @@ def claim(n: int, check_eligibility: bool = True) -> dict | None:
     Returns:
         ``{"claim_id", "items", "dropped"}``, or ``None`` when nothing is left
         to claim right now.
+
+    Raises:
+        BacklogUnreadable: When a file the claim depends on cannot be read
+            (nothing is claimed or dropped; try again later). A failed write
+            raises the storage error.
     """
-    backlog = load_backlog()
+    backlog = load_backlog(strict=True)
     items = backlog["items"]
     if not items or n <= 0 or backlog["paused"]:
         return None
-    taken = claimed_ids() | hosted_annotator_ids()
+    taken = claimed_ids(strict=True) | hosted_annotator_ids(strict=True)
     candidates = [i for i in items[: n * _SCAN_FACTOR + len(taken)] if i not in taken]
     candidates = candidates[: n * _SCAN_FACTOR]
     dropped: list[str] = []
     if check_eligibility and candidates:
-        wanted = set(eligible_ids(candidates, retry_ids=backlog["retry"]))
+        wanted = set(eligible_ids(candidates, retry_ids=backlog["retry"], strict=True))
         dropped = [i for i in candidates if i not in wanted]
         candidates = [i for i in candidates if i in wanted]
         if dropped:

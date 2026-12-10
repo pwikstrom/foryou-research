@@ -188,7 +188,9 @@ def store(tmp_path, monkeypatch):
 
     os.makedirs(tmp_path / "store")
     monkeypatch.setattr(data_io, "resolve_paths", _resolve)
-    monkeypatch.setattr(backlog, "eligible_ids", lambda ids=None, retry_ids=(): list(ids or []))
+    monkeypatch.setattr(
+        backlog, "eligible_ids", lambda ids=None, retry_ids=(), **_: list(ids or [])
+    )
     return tmp_path
 
 
