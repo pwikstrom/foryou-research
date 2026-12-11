@@ -357,14 +357,61 @@ def build_document_h(row: pd.Series) -> str:
     return "\n".join(f"{label}: {content}" for label, content in document_lines_h(row).items())
 
 
+# Columns for the "b1e1" document (see build_document_b1e1): the "h" columns
+# plus the caption's words without hashtags.
+ANNO_DOC_COLS_B1E1 = ANNO_DOC_COLS_H
+SCRAPE_DOC_COLS_B1E1 = SCRAPE_DOC_COLS_H + ["desc_not_hashtags"]
+
+
+def document_lines_b1e1(row) -> dict:
+    """The labelled lines of the "b1e1" document, in order (label -> content).
+
+    The "h" lines with type of story taken out of the ``Activity`` line (it
+    keeps the main activity only) and a ``Caption`` line added last.
+
+    Args:
+        row: A mapping or Series carrying :data:`ANNO_DOC_COLS_B1E1` and
+            :data:`SCRAPE_DOC_COLS_B1E1`.
+
+    Returns:
+        An ordered dict of nine or ten lines.
+    """
+    lines = document_lines_h(row)
+    lines["Activity"] = _text(row.get("main_activity"), 40)
+    lines["Caption"] = _list(row.get("desc_not_hashtags"), _CAP_DESC_V2) or "(none)"
+    return lines
+
+
+def build_document_b1e1(row: pd.Series) -> str:
+    """The "b1e1" document: the "h" text, type of story out, caption in.
+
+    Design B1E1 of the embeddings tests (December 2026): steadier than "h"
+    when the annotating model changes, while carrying as much about each
+    video. Type of story is a codebook category; leaving it out keeps
+    categories borrowed from look-alike videos from echoing the model's own.
+    The caption is the uploader's own words (hashtags have their own line),
+    at most 300 characters, ``(none)`` when there is none.
+
+    Args:
+        row: A row carrying :data:`ANNO_DOC_COLS_B1E1` and
+            :data:`SCRAPE_DOC_COLS_B1E1`.
+
+    Returns:
+        The assembled document string (nine or ten labelled lines).
+    """
+    return "\n".join(f"{label}: {content}" for label, content in document_lines_b1e1(row).items())
+
+
 # Document variants: name -> (builder, annotation columns, scrape columns).
-# "h" is the text the Hub embeds; "v1" is the original text, kept so its
-# stored vectors stay readable; "v2" is a retired experiment (its pilot
-# stamped vectors under a "<model>+docv2" model key).
+# "h" is the text the Hub embeds by default; "b1e1" is its successor (type of
+# story out, caption in); "v1" is the original text, kept so its stored
+# vectors stay readable; "v2" is a retired experiment (its pilot stamped
+# vectors under a "<model>+docv2" model key).
 DOC_VARIANTS = {
     "v1": (build_document, ANNO_DOC_COLS, SCRAPE_DOC_COLS),
     "v2": (build_document_v2, ANNO_DOC_COLS_V2, SCRAPE_DOC_COLS_V2),
     "h": (build_document_h, ANNO_DOC_COLS_H, SCRAPE_DOC_COLS_H),
+    "b1e1": (build_document_b1e1, ANNO_DOC_COLS_B1E1, SCRAPE_DOC_COLS_B1E1),
 }
 
 # The variant of every vector stored before variants existed (rows without a

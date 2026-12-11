@@ -28,6 +28,15 @@ public version. Entries below describe the Hub as it stands at that release.
 
 ### Added
 
+- **A second embedding text, `"b1e1"`.** The nine-line text with type of
+  story taken out of the Activity line and the caption's words (without
+  hashtags, at most 300 characters) added as a last line. In tests on about
+  21,000 videos coded by two annotating models it moved a video less when the
+  model changed and carried as much about each video. Not the default: set
+  `doc_variant = "b1e1"` under `[embedding]` to embed every annotated video
+  with it (the Hub switches when the new vectors are complete, as for any
+  change of text).
+
 - **Picture and sound in the annotation pass.** The annotation contract can
   declare extracted fields (`[[extracted]]`) beside the coded ones: stills
   (one every 4 seconds, at least 8 and at most 32; one from each image of a

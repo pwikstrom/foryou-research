@@ -1173,8 +1173,13 @@ Design points:
   (main gender and main ethnicity; a value that means "nothing" is left out,
   and so is the line when both are), Sounds/music, Hashtags. The original
   seven-line text is `"v1"` (`build_document`: no Symbols/brands or People
-  line, 800 characters of transcript). `[embedding] doc_variant` picks the
-  text new vectors are built from.
+  line, 800 characters of transcript). `"b1e1"` (`build_document_b1e1`) is
+  the nine-line text with type of story taken out of the Activity line (it
+  keeps the main activity) and a Caption line added last: the caption's
+  words without hashtags, at most 300 characters, `(none)` when there are
+  none. It moves less when the annotating model changes and carries as much
+  about each video. `[embedding] doc_variant` picks the text new vectors are
+  built from.
 - **Where each text's vectors live.** `"v1"` shards are
   `video_embeddings__*.parquet`; any other text's are
   `video_embeddings_<text>__*.parquet` (and its dense-store files carry

@@ -280,6 +280,88 @@ def test_config_pin_wins_and_stops_the_switch(store, monkeypatch):
     assert embeddings.active_doc_variant(MODEL) == "h"
 
 
+# ---- the "b1e1" text --------------------------------------------------------
+
+
+def test_b1e1_document_golden():
+    row = {
+        **_row("v1"),
+        "music_title": "original sound",
+        "desc_hashtags": ["fyp", "food"],
+        "desc_not_hashtags": "Dinner in ten minutes",
+    }
+    assert embeddings.build_document_b1e1(row) == (
+        "Story: A story about v1.\n"
+        "Activity: cooking\n"
+        "Spoken: hello there\n"
+        "On-screen text: SALE\n"
+        "Objects: cup table\n"
+        "Symbols/brands: flag Acme\n"
+        "People: female; multiple\n"
+        "Sounds/music: sizzle; upbeat; original sound\n"
+        "Hashtags: fyp food\n"
+        "Caption: Dinner in ten minutes"
+    )
+
+
+@pytest.mark.parametrize(
+    "caption, expected",
+    [(None, "(none)"), (pd.NA, "(none)"), ("", "(none)"), ("c" * 400, "c" * 300)],
+)
+def test_b1e1_caption_line(caption, expected):
+    lines = embeddings.document_lines_b1e1(_row("v", desc_not_hashtags=caption))
+    assert lines["Caption"] == expected
+    assert list(lines)[-1] == "Caption"
+
+
+def test_b1e1_activity_line_has_no_type_of_story():
+    lines = embeddings.document_lines_b1e1(_row("v", main_activity="m" * 60, type_of_story="skit"))
+    assert lines["Activity"] == "m" * 40
+    # Every other line is the "h" line.
+    h = embeddings.document_lines_h(_row("v", main_activity="m" * 60, type_of_story="skit"))
+    assert {k: v for k, v in lines.items() if k not in ("Activity", "Caption")} == {
+        k: v for k, v in h.items() if k != "Activity"
+    }
+
+
+def test_move_from_h_to_b1e1_held_until_the_pin_is_lifted(store, monkeypatch):
+    from fyp.core.fyp_config import fyp_cf
+
+    rows = [_row("a"), _row("b")]
+    _save_tables(rows)
+    assert embeddings.embed_pending()["doc_variant"] == "h"
+    assert embeddings.active_doc_variant(MODEL) == "h"
+    scrapes = pd.DataFrame(
+        {
+            "item_id": ["a", "b"],
+            "music_title": ["original sound"] * 2,
+            "desc_hashtags": [["fyp"]] * 2,
+            "desc_not_hashtags": ["Dinner tonight", None],
+        }
+    )
+    data_io.save_parquet(df=scrapes, storage_location="recoded", filename=embeddings.SCRAPES_FILE)
+
+    # The text is set to b1e1 and readers are held on h while it is built.
+    monkeypatch.setitem(fyp_cf["embedding"], "doc_variant", "b1e1")
+    monkeypatch.setitem(fyp_cf["embedding"], "read_doc_variant", "h")
+    embeddings._active_cache.clear()
+    result = embeddings.embed_pending()
+    assert result["doc_variant"] == "b1e1" and result["embedded"] == 2
+    assert result["shard"].startswith("video_embeddings_b1e1__")
+    assert result["switched"] is False
+    assert sorted(store.texts)[0].endswith("\nCaption: Dinner tonight")
+    assert sorted(store.texts)[1].endswith("\nCaption: (none)")
+    assert embeddings.active_doc_variant(MODEL) == "h"
+    assert embeddings.embedded_item_ids(MODEL, "b1e1") == {"a", "b"}
+
+    # Lifting the hold: the next refresh switches readers to b1e1.
+    monkeypatch.delitem(fyp_cf["embedding"], "read_doc_variant")
+    embeddings._active_cache.clear()
+    assert embeddings.embed_pending()["switched"] is True
+    assert embeddings.active_doc_variant(MODEL) == "b1e1"
+    assert len(embeddings.load_embeddings(model=MODEL, doc_variant="h")[0]) == 2
+
+
 # ---- staleness --------------------------------------------------------------
 
 
