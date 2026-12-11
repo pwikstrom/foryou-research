@@ -37,6 +37,16 @@ public version. Entries below describe the Hub as it stands at that release.
   with it (the Hub switches when the new vectors are complete, as for any
   change of text).
 
+- **Text, picture and sound in one vector (`"b1e1mix"`).** Each video's
+  `"b1e1"` vector joined with its picture and sound vectors at shares set by
+  `picture_share` and `sound_share` under `[embedding]` (0.1 each by default).
+  Set `doc_variant = "b1e1mix"`: the embeddings refresh embeds `"b1e1"`,
+  copies the picture and sound vectors once into a compact file, makes the
+  joined vectors, and the Hub switches when they are complete. Changing a
+  share makes them again without any embedding. A joined vector is about
+  1.8 times as long as a text vector, and so is the memory of every step
+  that holds all of them.
+
 - **Picture and sound in the annotation pass.** The annotation contract can
   declare extracted fields (`[[extracted]]`) beside the coded ones: stills
   (one every 4 seconds, at least 8 and at most 32; one from each image of a

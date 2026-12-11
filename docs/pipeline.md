@@ -1180,6 +1180,21 @@ Design points:
   none. It moves less when the annotating model changes and carries as much
   about each video. `[embedding] doc_variant` picks the text new vectors are
   built from.
+- **Text, picture and sound in one vector.** `"b1e1mix"`
+  (`fyp/analysis/embedding_mix.py`, decision 0033) is a text of its own whose
+  vectors join each video's corrected `"b1e1"` vector with its picture
+  (`picture_vector`) and sound (`sound_vector`) vectors: each part centred on
+  a fixed centre, at length 1, times the square root of its share
+  (`[embedding] picture_share`, `sound_share`; the text gets the rest), side
+  by side, a missing part as zeros. With it as the build text the refresh
+  embeds `"b1e1"` first, then copies the picture and sound vectors of each
+  annotation rows file once into `extracted/picture_sound__*.parquet`
+  (`picture_sound_folded.json` names the files done) and makes the mix
+  vectors into `video_embeddings_b1e1mix__*.parquet`. Each row records the
+  text row, parts, shares, centres and corrections it came from, and is made
+  again, from stored vectors only, when any of them changes. The centres
+  (`recoded/embedding_mix_centres__<model>__doc-b1e1mix.json`) are made again
+  when the stored corrections or a part's version change.
 - **Where each text's vectors live.** `"v1"` shards are
   `video_embeddings__*.parquet`; any other text's are
   `video_embeddings_<text>__*.parquet` (and its dense-store files carry

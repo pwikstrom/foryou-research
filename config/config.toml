@@ -229,6 +229,13 @@ doc_variant = "h"
 # Optional pin: the text readers use, whatever has been built (no automatic
 # switch while set). Leave unset in normal use.
 # read_doc_variant = "v1"
+# "b1e1mix" joins each video's "b1e1" vector with its picture and sound
+# vectors (the [[extracted]] picture_vector and sound_vector fields), each
+# part centred, at length 1 and weighted by its share; the text gets the
+# rest. Changing a share makes the mix vectors again from stored vectors (no
+# model calls); then refresh the map and the sessions data.
+# picture_share = 0.1
+# sound_share = 0.1
 
 # Default Gemini embedding backend (Vertex AI or API-key mode).
 # gemini-embedding-001 supports Matryoshka truncation to 768/1536/3072 dims;

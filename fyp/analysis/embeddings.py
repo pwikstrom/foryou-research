@@ -412,7 +412,21 @@ DOC_VARIANTS = {
     "v2": (build_document_v2, ANNO_DOC_COLS_V2, SCRAPE_DOC_COLS_V2),
     "h": (build_document_h, ANNO_DOC_COLS_H, SCRAPE_DOC_COLS_H),
     "b1e1": (build_document_b1e1, ANNO_DOC_COLS_B1E1, SCRAPE_DOC_COLS_B1E1),
+    # A mix (see MIX_VARIANTS) is listed with the text it is built from.
+    "b1e1mix": (build_document_b1e1, ANNO_DOC_COLS_B1E1, SCRAPE_DOC_COLS_B1E1),
 }
+
+# Mix "texts": each vector joins the video's vector under the base text with
+# its picture and sound vectors (:mod:`fyp.analysis.embedding_mix`). Mix name
+# -> base text. Setting a mix as ``[embedding] doc_variant`` makes the refresh
+# embed the base text first, then make the mix vectors from stored vectors.
+MIX_VARIANTS = {"b1e1mix": "b1e1"}
+
+
+def text_variant_of(doc_variant: str) -> str:
+    """The text a variant's vectors are embedded from (a mix's base text)."""
+    return MIX_VARIANTS.get(doc_variant, doc_variant)
+
 
 # The variant of every vector stored before variants existed (rows without a
 # ``doc_variant`` stamp, in shards with the original file-name prefix).
@@ -1068,6 +1082,12 @@ def embed_pending(batch_size: int = 20000, reporter=None) -> dict:
     worked through and readers are still on another variant, they are
     switched over (see :func:`_maybe_switch`).
 
+    When the build variant is a mix (:data:`MIX_VARIANTS`), the backlog is
+    its base text's; once that is worked through, the calls make the mix
+    vectors instead (:func:`fyp.analysis.embedding_mix.mix_pending`), and
+    ``embedded`` counts those, ``folded`` the rows files whose picture and
+    sound vectors were copied.
+
     Args:
         batch_size: Maximum number of videos to embed in this call.
         reporter: Optional status reporter.
@@ -1089,7 +1109,9 @@ def embed_pending(batch_size: int = 20000, reporter=None) -> dict:
     backend = active_embedding_backend()
     model = backend.model_id()
     dim = backend.dim()
-    doc_variant = build_doc_variant()
+    target = build_doc_variant()
+    # A mix is made from its base text's vectors: embed that text first.
+    doc_variant = text_variant_of(target)
     _, anno_cols, scrape_cols = DOC_VARIANTS[doc_variant]
 
     versions = annotated_ok_versions()
@@ -1112,6 +1134,23 @@ def embed_pending(batch_size: int = 20000, reporter=None) -> dict:
     }
 
     if not todo:
+        if target != doc_variant:
+            from fyp.analysis import embedding_mix
+
+            mix = embedding_mix.mix_pending(
+                model, target, batch_size=max(batch_size, embedding_mix.MIX_BATCH), log=_log
+            )
+            result.update(
+                {
+                    "embedded": mix["mixed"],
+                    "remaining": mix["remaining"],
+                    "shard": mix["shard"],
+                    "doc_variant": target,
+                    "switched": mix["switched"],
+                    "folded": mix["folded"],
+                }
+            )
+            return result
         result["switched"] = _maybe_switch(model, doc_variant, versions, 0, _log)
         return result
 
@@ -1196,6 +1235,11 @@ def embed_pending(batch_size: int = 20000, reporter=None) -> dict:
         }
     )
     if remaining == 0:
+        if target != doc_variant:
+            # The text is done; the next call makes the mix vectors.
+            _log(f"Text '{doc_variant}' done; the mix '{target}' is made next.")
+            result["remaining"] = max(1, len(todo) - len(kept_ids))
+            return result
         result["switched"] = _maybe_switch(
             model, doc_variant, versions, len(todo) - len(kept_ids), _log
         )

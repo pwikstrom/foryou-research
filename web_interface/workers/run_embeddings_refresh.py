@@ -192,7 +192,7 @@ def run_embeddings_refresh(
         _release_lease(run_id)
         return None
 
-    if embedded == 0:
+    if embedded == 0 and not result.get("folded"):
         # Nothing was written (e.g. the whole batch failed); stop rather than
         # spin a chain that re-attempts the same failing head slice forever.
         reporter.log("No new embeddings written this batch; stopping chain.")
