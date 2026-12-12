@@ -275,3 +275,36 @@ def test_the_mix_waits_while_rows_files_are_left_to_fold(store, monkeypatch):
     assert waiting["folded"] == 1 and waiting["embedded"] == 0 and waiting["remaining"] > 0
     done = embeddings.embed_pending()
     assert done["folded"] == 1 and done["embedded"] == 1 and done["remaining"] == 0
+
+
+def test_the_mix_goes_on_from_where_it_stopped(store, monkeypatch):
+    """Batches smaller than the corpus make new videos each time, never the same ones.
+
+    While some videos have no mix row yet, lining the stored rows up against all
+    videos leaves gaps; the stored text times (nanoseconds, about 1.8e18) must
+    stay exact through that, or every stored row looks out of date and the
+    first batch is made again for ever.
+    """
+    monkeypatch.setattr(embedding_mix, "MIX_BATCH", 2)
+    ids = ["a", "b", "c", "d", "e"]
+    _save_tables(ids)
+    _rows_file("1", [(i, "picture", "ex_pic") for i in ids])
+    made = []
+    for _ in range(12):
+        result = embeddings.embed_pending(batch_size=2)
+        if result["doc_variant"] == "b1e1mix" and result["embedded"]:
+            made.append(result["embedded"])
+        if result["remaining"] == 0 and not result["embedded"] and not result.get("folded"):
+            break
+    assert made == [2, 2, 1]
+    assert embeddings.embed_pending(batch_size=2)["embedded"] == 0
+
+
+def test_stored_source_times_are_read_exactly():
+    ns = 1797049913001737000  # not representable as a float
+    assert embedding_mix._as_ns(pd.Series([str(ns), None, ""], dtype="string")).tolist() == [
+        ns,
+        -1,
+        -1,
+    ]
+    assert embedding_mix._as_ns(pd.Series([ns, ns + 1], dtype="int64")).tolist() == [ns, ns + 1]

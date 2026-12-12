@@ -361,6 +361,27 @@ def _basis(share: dict, centres: dict, stamp: str) -> str:
     )
 
 
+def _as_ns(values) -> np.ndarray:
+    """Exact int64 nanoseconds from stored ints or digit strings; -1 where missing.
+
+    Times in nanoseconds (about 1.8e18) do not fit a float exactly, so they are
+    never allowed to pass through one.
+    """
+    series = pd.Series(values)
+    if pd.api.types.is_integer_dtype(series.dtype) and not series.isna().any():
+        return series.to_numpy(dtype=np.int64)
+    out = np.full(len(series), -1, dtype=np.int64)
+    for i, value in enumerate(series.to_numpy(dtype=object)):
+        if value is None or value is pd.NA or value == "":
+            continue
+        if isinstance(value, float):
+            if np.isnan(value):
+                continue
+            raise ValueError("a stored source time was a float and may have lost precision")
+        out[i] = int(value)
+    return out
+
+
 def _scan_mix(model: str, mix_variant: str) -> pd.DataFrame:
     """The newest mix row per video: ``item_id`` → ``source_ns``, ``parts``, ``basis``."""
     frames = []
@@ -377,7 +398,7 @@ def _scan_mix(model: str, mix_variant: str) -> pd.DataFrame:
                     {
                         "item_id": df["item_id"].astype(str).to_numpy(dtype=object),
                         "created_ns": embeddings._created_ns(df),
-                        "source_ns": df["source_ns"].to_numpy(dtype="int64", na_value=-1),
+                        "source_ns": _as_ns(df["source_ns"]),
                         "parts": df["parts"].astype("string").fillna("").to_numpy(dtype=object),
                         "basis": df["basis"].astype("string").fillna("").to_numpy(dtype=object),
                     }
@@ -476,18 +497,19 @@ def mix_pending(model: str, mix_variant: str, batch_size: int = MIX_BATCH, log=l
         },
         index=have_text,
     )
-    stored = _scan_mix(model, mix_variant).reindex(have_text)
+    # Lined up with fill values, never NaN: a gap would turn the stored
+    # nanosecond times into floats, which cannot hold them exactly, and every
+    # stored row would then look out of date.
+    stored = _scan_mix(model, mix_variant)
+    present = have_text.isin(stored.index)
+    stored_ns = stored["source_ns"].reindex(have_text, fill_value=-1).to_numpy(dtype=np.int64)
+    stored_basis = stored["basis"].reindex(have_text, fill_value="").to_numpy(dtype=object)
+    stored_parts = stored["parts"].reindex(have_text, fill_value="").to_numpy(dtype=object)
     need = (
-        stored["basis"].isna().to_numpy()
-        | (stored["basis"].fillna("").to_numpy(dtype=object) != basis)
-        | (
-            pd.to_numeric(stored["source_ns"], errors="coerce").fillna(-1).to_numpy(dtype=np.int64)
-            != current["source_ns"].to_numpy()
-        )
-        | (
-            stored["parts"].fillna("").to_numpy(dtype=object)
-            != current["parts"].to_numpy(dtype=object)
-        )
+        ~present
+        | (stored_basis != basis)
+        | (stored_ns != current["source_ns"].to_numpy(dtype=np.int64))
+        | (stored_parts != current["parts"].to_numpy(dtype=object))
     )
     todo = have_text[need][:batch_size]
     pending_after = int(need.sum()) - len(todo)
