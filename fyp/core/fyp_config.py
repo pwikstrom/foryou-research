@@ -285,6 +285,17 @@ def initialize(verbose: bool = False, abs_project_root_path: str = None) -> dict
 
     cf["paths"]["project_root"] = abs_project_root_path
 
+    # A hosted install can build or read another embedding text than the
+    # committed default without changing it for every install: Cloud Run has
+    # no config.local.toml, so these two come from the environment.
+    for key, env_name in (
+        ("doc_variant", "FYP_EMBEDDING_DOC_VARIANT"),
+        ("read_doc_variant", "FYP_EMBEDDING_READ_DOC_VARIANT"),
+    ):
+        value = os.environ.get(env_name, "").strip()
+        if value:
+            cf.setdefault("embedding", {})[key] = value
+
     # Hoist any legacy flat [machine] layout (old configs/overlays) into the
     # per-backend schema BEFORE the env-secret writes below target it.
     _normalize_machine_config(cf)

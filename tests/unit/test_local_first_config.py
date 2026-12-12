@@ -85,3 +85,22 @@ def test_change_me_placeholder_fails_loud(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="CHANGE-ME"):
         fyp_config.initialize(abs_project_root_path=str(root))
+
+
+def test_embedding_text_can_be_set_by_the_environment(tmp_path, monkeypatch):
+    """A hosted install sets its embedding text without editing the shared default."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    monkeypatch.delenv("FYP_FORCE_GCS", raising=False)
+    root = _temp_project(tmp_path)
+    monkeypatch.delenv("FYP_EMBEDDING_DOC_VARIANT", raising=False)
+    monkeypatch.delenv("FYP_EMBEDDING_READ_DOC_VARIANT", raising=False)
+    cf = fyp_config.initialize(abs_project_root_path=str(root))
+    assert cf["embedding"]["doc_variant"] == "h"
+    assert "read_doc_variant" not in cf["embedding"]
+
+    monkeypatch.setenv("FYP_EMBEDDING_DOC_VARIANT", "b1e1mix")
+    monkeypatch.setenv("FYP_EMBEDDING_READ_DOC_VARIANT", "h")
+    cf = fyp_config.initialize(abs_project_root_path=str(root))
+    assert cf["embedding"]["doc_variant"] == "b1e1mix"
+    assert cf["embedding"]["read_doc_variant"] == "h"
