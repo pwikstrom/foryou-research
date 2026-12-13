@@ -299,7 +299,8 @@ def reduce_batched(
         )
 
     pca_dim = min(pca_dim, dim, max(1, n_sample))
-    pca = PCA(n_components=pca_dim, svd_solver="randomized", random_state=0)
+    # copy=False: the fit centres the sample in place; it is not used again.
+    pca = PCA(n_components=pca_dim, svd_solver="randomized", random_state=0, copy=False)
     pca.fit(sample_vectors)
     del sample_vectors
 
