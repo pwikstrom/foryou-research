@@ -33,6 +33,15 @@ picture and sound vectors when they are first needed. They are made again,
 and with them every mix vector, when the stored corrections or a part's
 version change.
 
+The mix's store keeps one row per video (decision 0035). Text vectors keep
+their older rows, because they cost money to make again; mix rows are made
+from stored vectors and can always be made again. So once every video has a
+current mix row, :func:`retire_superseded` takes the older rows out: a shard
+holding only superseded rows is deleted, and a shard holding some current
+rows has them copied into a fresh shard first. A shard is deleted only when
+every row in it is held, as new or newer, by a shard that stays and was read
+back, so a dropped connection half way leaves both rows, never neither.
+
 Picture and sound vectors are read from a compact copy, folded from the
 annotation rows files (``extracted__*.parquet``, read once each) into
 ``picture_sound__*.parquet`` in the ``extracted`` location, with
@@ -443,6 +452,138 @@ def _write_mix_shard(
     return shard
 
 
+def _shard_rows(model: str, shard: str) -> pd.DataFrame | None:
+    """A mix shard's ``item_id`` and ``created_ns`` per row; None when it holds another model's rows."""
+    df = data_io.load_parquet_selective(
+        storage_location=embeddings.STORE_LOCATION,
+        filename=shard,
+        columns=["item_id", "model", "created_at"],
+    )
+    if df is None:
+        return pd.DataFrame({"item_id": [], "created_ns": []})
+    if not embeddings._model_mask(df, model).all():
+        return None
+    return pd.DataFrame(
+        {
+            "item_id": df["item_id"].astype(str).to_numpy(dtype=object),
+            "created_ns": embeddings._created_ns(df),
+        }
+    )
+
+
+def _covered(rows: pd.DataFrame, others: pd.DataFrame) -> bool:
+    """Whether every row in ``rows`` is held, as new or newer, by a row in ``others``."""
+    if len(rows) == 0:
+        return True
+    if len(others) == 0:
+        return False
+    best = others.groupby("item_id", sort=False)["created_ns"].max()
+    theirs = best.reindex(rows["item_id"].to_numpy()).to_numpy(dtype=float)
+    return bool((~np.isnan(theirs) & (theirs >= rows["created_ns"].to_numpy(dtype=float))).all())
+
+
+def retire_superseded(model: str, mix_variant: str, log=logger.info) -> dict:
+    """Keep one row per video in a mix's store: retire the rows a newer one replaced.
+
+    Called once every video has a current mix row. Steps, each safe to stop
+    after:
+
+    1. Every shard holding both current and superseded rows has its current
+       rows copied, unchanged (same vectors, same times), into a fresh shard,
+       which is read back and checked.
+    2. Each shard is deleted only if every row in it is held, as new or
+       newer, by the shards that stay. The check is made again before each
+       deletion against what is left, so two shards holding the same rows
+       never both go.
+
+    Text stores never come here: their older rows cost money to make again.
+    The dense store sees a retired shard vanish and drops its part without a
+    rebuild (:func:`fyp.analysis.embedding_store.ensure_dense_store`).
+
+    Returns:
+        ``{"copied": rows copied, "retired": shards deleted, "kept": shards left}``.
+    """
+    if mix_variant not in embeddings.MIX_VARIANTS:
+        raise ValueError(f"'{mix_variant}' is not a mix; its older rows are kept")
+    out = {"copied": 0, "retired": 0, "kept": 0}
+    tables: dict[str, pd.DataFrame] = {}
+    for shard in sorted(embeddings._list_shards(mix_variant)):
+        rows = _shard_rows(model, shard)
+        if rows is not None:
+            tables[shard] = rows
+    if not tables:
+        return out
+    names = list(tables)
+    table = pd.concat(
+        [t.assign(shard=name) for name, t in tables.items()], ignore_index=True, copy=False
+    )
+    win = embeddings.latest_row_mask(table["item_id"].to_numpy(), table["created_ns"].to_numpy())
+    table["win"] = win
+    per_shard = table.groupby("shard", sort=False)["win"].agg(["sum", "size"])
+    partial = [n for n in names if 0 < per_shard.loc[n, "sum"] < per_shard.loc[n, "size"]]
+    stale = [n for n in names if per_shard.loc[n, "sum"] < per_shard.loc[n, "size"]]
+    if not stale:
+        out["kept"] = len(names)
+        return out
+
+    # 1. Copy the current rows out of shards that also hold superseded ones.
+    for shard in partial:
+        full = data_io.load_parquet_selective(
+            storage_location=embeddings.STORE_LOCATION, filename=shard
+        )
+        keep = table.loc[table["shard"] == shard, "win"].to_numpy(dtype=bool)
+        if full is None or len(full) != len(keep):
+            log(f"Mix '{mix_variant}': {shard} changed while being read; left as it is.")
+            continue
+        copy = full[keep].reset_index(drop=True)
+        name = f"{embeddings.shard_prefix(mix_variant)}{uuid.uuid4().hex}{embeddings.SHARD_SUFFIX}"
+        data_io.save_parquet(df=copy, storage_location=embeddings.STORE_LOCATION, filename=name)
+        back = data_io.load_parquet_selective(
+            storage_location=embeddings.STORE_LOCATION, filename=name
+        )
+        same = (
+            back is not None
+            and len(back) == len(copy)
+            and (
+                back["item_id"].astype(str).to_numpy() == copy["item_id"].astype(str).to_numpy()
+            ).all()
+            and (embeddings._created_ns(back) == embeddings._created_ns(copy)).all()
+            and back["embedding"].tolist() == copy["embedding"].tolist()
+        )
+        if not same:
+            data_io.remove(storage_location=embeddings.STORE_LOCATION, filename=name)
+            log(f"Mix '{mix_variant}': the copy of {shard} did not read back; left as it is.")
+            continue
+        tables[name] = _shard_rows(model, name)
+        out["copied"] += len(copy)
+        del full, copy, back
+
+    # 2. Read every shard back once, then delete each stale shard whose rows
+    # the shards left still hold.
+    fresh = {n: _shard_rows(model, n) for n in tables}
+    if any(t is None or len(t) != len(tables[n]) for n, t in fresh.items()):
+        log(f"Mix '{mix_variant}': the store changed during retirement; nothing retired.")
+        out["kept"] = len(tables)
+        return out
+    for shard in stale:
+        others = [n for n in tables if n != shard]
+        present = set(embeddings._list_shards(mix_variant))
+        if not all(n in present for n in others):
+            log(f"Mix '{mix_variant}': a shard went missing during retirement; stopping.")
+            break
+        if not _covered(tables[shard], pd.concat([fresh[n] for n in others], ignore_index=True)):
+            continue
+        data_io.remove(storage_location=embeddings.STORE_LOCATION, filename=shard)
+        del tables[shard]
+        out["retired"] += 1
+    out["kept"] = len(tables)
+    log(
+        f"Mix '{mix_variant}': retired {out['retired']} shard(s) of superseded rows "
+        f"({out['copied']:,} current rows copied first); {out['kept']} shard(s) kept."
+    )
+    return out
+
+
 def mix_pending(model: str, mix_variant: str, batch_size: int = MIX_BATCH, log=logger.info) -> dict:
     """Make the mix vectors that are missing or out of date, up to ``batch_size``.
 
@@ -456,10 +597,17 @@ def mix_pending(model: str, mix_variant: str, batch_size: int = MIX_BATCH, log=l
     hold).
 
     Returns:
-        ``{"mixed", "remaining", "folded", "switched", "shard"}``.
+        ``{"mixed", "remaining", "folded", "switched", "shard", "retired"}``.
     """
     base = embeddings.MIX_VARIANTS[mix_variant]
-    result = {"mixed": 0, "remaining": 0, "folded": 0, "switched": False, "shard": None}
+    result = {
+        "mixed": 0,
+        "remaining": 0,
+        "folded": 0,
+        "switched": False,
+        "shard": None,
+        "retired": 0,
+    }
     fold = fold_new(max_seconds=FOLD_SECONDS, log=log)
     result["folded"] = fold["folded"]
     versions = embeddings.annotated_ok_versions()
@@ -557,5 +705,12 @@ def mix_pending(model: str, mix_variant: str, batch_size: int = MIX_BATCH, log=l
     lacking = len(versions) - len(have_text) + pending_after
     result["remaining"] = pending_after
     if pending_after == 0:
+        # Every video has a current mix row: the older ones can go. A clean-up
+        # that stops half way (a dropped connection) leaves both rows and is
+        # finished by the next call, so it never fails the run.
+        try:
+            result["retired"] = retire_superseded(model, mix_variant, log=log)["retired"]
+        except Exception as exc:
+            log(f"WARNING: retiring superseded mix rows stopped ({exc}); the next run goes on.")
         result["switched"] = embeddings._maybe_switch(model, mix_variant, versions, lacking, log)
     return result

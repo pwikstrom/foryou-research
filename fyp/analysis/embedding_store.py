@@ -256,6 +256,18 @@ class DenseIndex:
     # with_provenance=True)): the annotation version each vector's text was
     # built from (null = stored before versions were recorded).
     annotation_versions: pa.Array | None = None
+    _sorted_rows: np.ndarray | None = None
+
+    def live_rows_in(self, start: int, stop: int) -> np.ndarray:
+        """The indexed (current) global rows in ``[start, stop)``, ascending.
+
+        A part can hold rows a newer vector of the same video has superseded;
+        these are the ones readers can still be asked for.
+        """
+        if self._sorted_rows is None:
+            self._sorted_rows = np.sort(self.rows.astype(np.int64))
+        lo, hi = np.searchsorted(self._sorted_rows, [start, stop])
+        return self._sorted_rows[lo:hi]
 
     def lookup(self, item_ids) -> tuple[np.ndarray, np.ndarray]:
         """Map item ids to global rows.
@@ -407,17 +419,44 @@ def _load_shard_for_scope(shard: str, model: str, doc_variant: str):
     )
     if df is None or len(df) == 0:
         return [], None, [], []
-    df = df[embeddings._scope_mask(df, model, doc_variant)]
-    if len(df) == 0:
+    mask = embeddings._scope_mask(df, model, doc_variant).to_numpy(dtype=bool)
+    if not mask.any():
         return [], None, [], []
-    ids = df["item_id"].astype(str).tolist()
-    mat = embeddings.decode_embeddings_arrow(df["embedding"], dtype=np.float16)
+    ids = df["item_id"].astype(str).to_numpy(dtype=object)[mask].tolist()
     if embeddings.ANNOTATION_VERSION_COL in df.columns:
         versions = df[embeddings.ANNOTATION_VERSION_COL].astype("string").to_numpy(dtype=object)
     else:
         versions = np.full(len(df), pd.NA, dtype=object)
-    return ids, mat, versions, embeddings._created_ns(df)
+    created_ns = embeddings._created_ns(df)
+    # Unpacked in slices into one float16 matrix: a joined-vector shard holds
+    # 100,000 rows of 2,816 numbers, and filtering the binary column whole
+    # would copy all of it (decision 0035).
+    column = getattr(df["embedding"].array, "_pa_array", None)
+    if column is None:
+        column = pa.chunked_array([pa.array(df["embedding"].tolist(), type=pa.large_binary())])
+    keep = np.flatnonzero(mask)
+    probe = embeddings.decode_embeddings_arrow(column.slice(int(keep[0]), 1), dtype=np.float16)
+    mat = np.empty((len(keep), probe.shape[1]), dtype=np.float16)
+    for lo in range(0, len(df), UNPACK_SLICE_ROWS):
+        hi = min(len(df), lo + UNPACK_SLICE_ROWS)
+        sel = mask[lo:hi]
+        if not sel.any():
+            continue
+        block = embeddings.decode_embeddings_arrow(column.slice(lo, hi - lo), dtype=np.float16)
+        first = int(mask[:lo].sum())
+        n_sel = int(sel.sum())
+        mat[first : first + n_sel] = block if n_sel == hi - lo else block[sel]
+        del block
+    del df, column
+    return ids, mat, versions[mask], created_ns[mask]
 
+
+# Rows unpacked from a shard at a time (see _load_shard_for_scope).
+UNPACK_SLICE_ROWS = 16_384
+# A dense part whose shard was retired (every row in it superseded) is kept
+# this long after it leaves the manifest, so a reader still holding the older
+# index can finish; the next build after that deletes the file.
+RETIRED_PART_GRACE_S = 6 * 3600
 
 _INDEX_COLUMNS = ["item_id", "row", embeddings.ANNOTATION_VERSION_COL, "created_ns"]
 # Superseded rows are read back in blocks of this many to take them out of the
@@ -425,14 +464,35 @@ _INDEX_COLUMNS = ["item_id", "row", embeddings.ANNOTATION_VERSION_COL, "created_
 _SUPERSEDED_BLOCK = 4096
 
 
-def ensure_dense_store(model: str, reporter=None, doc_variant: str | None = None) -> dict:
+def _drop_retired_parts(manifest: dict, log, now: float | None = None) -> bool:
+    """Delete the retired parts whose grace period is over; True when any went."""
+    now = time.time() if now is None else now
+    retired = list(manifest.get("retired_parts", []))
+    due = [r for r in retired if now - float(r.get("retired_at", 0.0)) >= RETIRED_PART_GRACE_S]
+    if not due:
+        return False
+    for r in due:
+        data_io.remove(storage_location=STORE_LOCATION, filename=r["filename"])
+    manifest["retired_parts"] = [r for r in retired if r not in due]
+    log(f"[DENSE] deleted {len(due)} retired part(s)")
+    return True
+
+
+def ensure_dense_store(
+    model: str, reporter=None, doc_variant: str | None = None, _rebuild: bool = False
+) -> dict:
     """Build or extend one scope's dense sidecar; idempotent and O(new shards).
 
     Compares the manifest's compacted-shard list against the store. Fresh →
     no-op. New shards only (every compacted shard still present with the same
-    size+mtime) → append one part per new shard. A compacted shard missing or
-    changed → full rebuild with a loud warning (the shard store is meant to be
-    append-only; a mutated shard means that invariant broke).
+    size+mtime) → append one part per new shard. A compacted shard that
+    vanished because it was retired (every row in it superseded by a newer
+    row of the same video, see :func:`fyp.analysis.embedding_mix.retire_superseded`)
+    → its part leaves the manifest and is deleted after
+    :data:`RETIRED_PART_GRACE_S`; nothing is rebuilt. A compacted shard
+    changed, or one vanished while it still held a video's current row → full
+    rebuild with a loud warning (the shard store is meant to be append-only;
+    a mutated shard means that invariant broke).
 
     Also maintains the manifest's running float64 vector sum and persists the
     exact corpus mean via :func:`save_corpus_mean`, fingerprint-stamped. The
@@ -467,21 +527,35 @@ def ensure_dense_store(model: str, reporter=None, doc_variant: str | None = None
     manifest = load_manifest(model, doc_variant)
 
     if manifest is not None and manifest.get("store_fingerprint") == fp:
+        if _drop_retired_parts(manifest, _log):
+            data_io.save_json(
+                data=manifest,
+                storage_location=STORE_LOCATION,
+                filename=_manifest_filename(model, doc_variant),
+            )
         return manifest
 
     compacted = list(manifest.get("compacted_shards", [])) if manifest else []
     current_by_name = {s["name"]: s for s in current}
-    intact = all(
-        c["name"] in current_by_name
-        and current_by_name[c["name"]]["size"] == c["size"]
-        and current_by_name[c["name"]]["mtime"] == c["mtime"]
+    vanished = [c for c in compacted if c["name"] not in current_by_name]
+    changed = [
+        c
         for c in compacted
-    )
+        if c["name"] in current_by_name
+        and (
+            current_by_name[c["name"]]["size"] != c["size"]
+            or current_by_name[c["name"]]["mtime"] != c["mtime"]
+        )
+    ]
+    intact = not vanished and not changed
 
     # Parts hold corrected vectors, so a correction stored or changed since
     # they were written means writing them all again from the shards.
     recorrect = manifest is not None and manifest.get("corrections") != corrections_stamp
-    if manifest is None or not intact or recorrect:
+    # Vanished shards alone may be retired ones: carry on appending, and check
+    # below that none of them held a current row.
+    retiring = manifest is not None and vanished and not changed and not recorrect and not _rebuild
+    if manifest is None or (not intact and not retiring) or recorrect or _rebuild:
         if recorrect and intact:
             _log(
                 f"[DENSE] {label}: the stored corrections changed; rebuilding the dense "
@@ -493,7 +567,7 @@ def ensure_dense_store(model: str, reporter=None, doc_variant: str | None = None
                 f"shard store is append-only, so this should not happen. "
                 f"Rebuilding the dense store from scratch."
             )
-        for part in (manifest or {}).get("parts", []):
+        for part in (manifest or {}).get("parts", []) + (manifest or {}).get("retired_parts", []):
             data_io.remove(storage_location=STORE_LOCATION, filename=part["filename"])
         manifest = {
             "model": model,
@@ -506,6 +580,17 @@ def ensure_dense_store(model: str, reporter=None, doc_variant: str | None = None
             "mean_sum": None,
         }
         compacted = []
+
+        vanished = []
+    vanished_names = {c["name"] for c in vanished}
+    compacted = [c for c in compacted if c["name"] not in vanished_names]
+    # Global row ranges of the retired shards' parts.
+    retired_ranges = [
+        (int(c["start_row"]), int(c["start_row"]) + int(c["rows"]))
+        for c in vanished
+        if c.get("rows") and c.get("start_row") is not None
+    ]
+    written_parts: list[str] = []
 
     done_names = {c["name"] for c in compacted}
     new_shards = [s for s in current if s["name"] not in done_names]
@@ -520,7 +605,14 @@ def ensure_dense_store(model: str, reporter=None, doc_variant: str | None = None
     parts = list(manifest["parts"])
     id_frames = []
     next_part = (
-        max((int(p["filename"].rsplit("part", 1)[1].split(".")[0]) for p in parts), default=-1) + 1
+        max(
+            (
+                int(p["filename"].rsplit("part", 1)[1].split(".")[0])
+                for p in parts + list(manifest.get("retired_parts", []))
+            ),
+            default=-1,
+        )
+        + 1
     )
 
     for state in new_shards:
@@ -545,6 +637,7 @@ def ensure_dense_store(model: str, reporter=None, doc_variant: str | None = None
             data_io.save_bytes(
                 data=mat.tobytes(), storage_location=STORE_LOCATION, filename=part_name
             )
+            written_parts.append(part_name)
             parts.append({"filename": part_name, "start_row": n_rows, "rows": len(ids)})
             entry["start_row"] = n_rows
             id_frames.append(
@@ -571,6 +664,7 @@ def ensure_dense_store(model: str, reporter=None, doc_variant: str | None = None
     # by item_id.
     if (
         id_frames
+        or vanished
         or manifest.get("n_rows", 0) != n_rows
         or not data_io.exists(storage_location=STORE_LOCATION, filename=index_file)
     ):
@@ -609,6 +703,20 @@ def ensure_dense_store(model: str, reporter=None, doc_variant: str | None = None
             keep = embeddings.latest_row_mask(
                 idx["item_id"].to_numpy(dtype=object), idx["created_ns"].to_numpy(dtype=np.int64)
             )
+            if retired_ranges:
+                kept_rows = idx.loc[keep, "row"].to_numpy(dtype=np.int64)
+                if any(((kept_rows >= lo) & (kept_rows < hi)).any() for lo, hi in retired_ranges):
+                    # A vanished shard still held a video's current row: it was
+                    # not a retirement. Undo this call's parts and rebuild.
+                    logger.warning(
+                        f"[DENSE] {label}: a vanished shard still held current vectors; "
+                        f"rebuilding the dense store from scratch."
+                    )
+                    for name in written_parts:
+                        data_io.remove(storage_location=STORE_LOCATION, filename=name)
+                    return ensure_dense_store(
+                        model, reporter=reporter, doc_variant=doc_variant, _rebuild=True
+                    )
             superseded = idx.loc[~keep, "row"].to_numpy(dtype=np.int64)
             if len(superseded) and mean_sum is not None:
                 # Take the superseded vectors out of the running sum, so the
@@ -645,6 +753,22 @@ def ensure_dense_store(model: str, reporter=None, doc_variant: str | None = None
             data_io.save_parquet(
                 df=idx.reset_index(drop=True), storage_location=STORE_LOCATION, filename=index_file
             )
+
+    # The retired shards' parts leave the manifest now, and their files go
+    # after the grace period (a reader may still hold the older index).
+    retired_parts = list(manifest.get("retired_parts", []))
+    if retired_ranges:
+        starts = {lo for lo, _ in retired_ranges}
+        now = time.time()
+        retired_parts += [
+            {"filename": p["filename"], "retired_at": now}
+            for p in parts
+            if int(p["start_row"]) in starts
+        ]
+        parts = [p for p in parts if int(p["start_row"]) not in starts]
+        _log(f"[DENSE] {label}: {len(vanished)} retired shard(s) left the store")
+    manifest["retired_parts"] = retired_parts
+    _drop_retired_parts(manifest, _log)
 
     manifest.update(
         {
@@ -683,14 +807,29 @@ def _dense_cache_dir() -> str:
     )
 
 
-def _fetch_part_bytes(filename: str) -> bytes | bytearray:
-    """Download one dense part from GCS (parallel ranged GETs for big blobs)."""
-    _, _, _, blob_name = data_io.resolve_paths(STORE_LOCATION, filename)
-    return data_io.download_blob_bytes(data_io.get_bucket(), blob_name)
+# Rows fetched per ranged read when a part's current rows are cached.
+CACHE_SLICE_ROWS = 16_384
+
+
+def _fetch_live_rows(filename: str, live_local: np.ndarray, dim: int, fh) -> None:
+    """Write one part's current rows to ``fh``, read by range in slices.
+
+    Only the rows the index points at are fetched, so the cache never holds a
+    superseded vector, and at most :data:`CACHE_SLICE_ROWS` rows are in memory.
+    """
+    row_bytes = dim * 2
+    for lo in range(0, len(live_local), CACHE_SLICE_ROWS):
+        chunk = live_local[lo : lo + CACHE_SLICE_ROWS]
+        buf = np.empty((len(chunk), dim), dtype=np.float16)
+        _read_part_ranged(
+            filename, chunk, np.arange(len(chunk)), buf, row_bytes, dim, DEFAULT_COALESCE_BYTES
+        )
+        fh.write(buf.tobytes())
+        del buf
 
 
 # Below this share of a part's rows, a ranged read is cheaper than caching the
-# part whole, and the cache is skipped for that part on that call. Measured: a
+# part, and the cache is skipped for that part on that call. Measured: a
 # one-collection sessions refresh wanted 3,299 vectors — ~0.5% of
 # each of 34 parts — and the cache pulled 1.4 GB in 21 s to serve ~10 MB; the
 # link's actual segmentation took 2 s. A full-rebuild link 0 sits at ~1.3%
@@ -699,65 +838,73 @@ def _fetch_part_bytes(filename: str) -> bytes | bytearray:
 CACHE_MIN_PART_DENSITY = 0.01
 
 
-def _cached_part_if_present(scope_key: str, part: dict, store_fp: str, dim: int) -> str | None:
-    """Local path of a dense part if the cache already holds it intact, else None.
+def _cache_file(scope_key: str, part: dict, store_fp: str) -> tuple[str, str]:
+    root = os.path.join(_dense_cache_dir(), scope_key, (store_fp or "nofp")[:16])
+    return root, os.path.join(root, f"{part['filename']}.live")
 
-    The presence probe :func:`_cached_part_path` uses before downloading, split
+
+def _cached_part_if_present(scope_key: str, part: dict, store_fp: str, n_live: int, dim: int):
+    """Local path of a part's cached current rows if the cache holds them intact, else None.
+
+    The presence probe :func:`_cached_part_path` uses before fetching, split
     out so :func:`read_vectors` can prefer a warm part without triggering a
     fetch for a cold one.
     """
-    root = os.path.join(_dense_cache_dir(), scope_key, (store_fp or "nofp")[:16])
-    path = os.path.join(root, part["filename"])
-    expected = int(part["rows"]) * dim * 2
-    if os.path.exists(path) and os.path.getsize(path) == expected:
+    _, path = _cache_file(scope_key, part, store_fp)
+    if os.path.exists(path) and os.path.getsize(path) == n_live * dim * 2:
         return path
     return None
 
 
-def _cached_part_path(scope_key: str, part: dict, store_fp: str, dim: int) -> str:
-    """Local path of one dense part, downloading it into the cache if absent.
+def _cached_part_path(
+    scope_key: str, part: dict, store_fp: str, live_local: np.ndarray, dim: int
+) -> str:
+    """Local path of one part's current rows, fetching them into the cache if absent.
 
-    Why a whole-part cache exists next to the ranged reads: a sessions link
-    asks for 3-15% of the corpus rows scattered over every part, and at that
-    density the coalesced ranges cover nearly the whole 1.9 GB store — ~30 s
-    per link however small the batch (measured). A task-runner
-    instance serves many links in a row, so paying that once per instance
-    and memory-mapping thereafter takes the phase to ~0 for every later link.
+    Why a cache exists next to the ranged reads: a sessions link asks for
+    3-15% of the corpus rows scattered over every part, and at that density
+    the coalesced ranges cover nearly the whole store — ~30 s per link
+    however small the batch (measured). A task-runner instance serves many
+    links in a row, so paying that once per instance and memory-mapping
+    thereafter takes the phase to ~0 for every later link.
 
-    Layout: ``<cache>/<scope key>/<fingerprint>/<part filename>`` (the scope
-    key is the model id, plus the document variant when not "v1"). Parts under one
-    store fingerprint are immutable (a shard-set change rebuilds or appends
-    under a new fingerprint), so a present file is trusted after a size check;
-    other fingerprints' directories for the model are evicted so the cache
-    holds one store at a time. Downloads go to a temp file and are renamed
-    into place, so a concurrent reader never sees a partial part.
+    The cache holds each part's current rows only (the rows the index points
+    at, in row order), never the rows a newer vector superseded, so it is the
+    size of one vector per video however often vectors were made again
+    (decision 0035).
+
+    Layout: ``<cache>/<scope key>/<fingerprint>/<part filename>.live`` (the
+    scope key is the model id, plus the document variant when not "v1"). The
+    index is fixed for a store fingerprint, so a present file of the right
+    size is trusted; other fingerprints' directories for the scope are
+    evicted so the cache holds one store at a time. Fetches go to a temp file
+    and are renamed into place, so a concurrent reader never sees a partial
+    file.
     """
-    path = _cached_part_if_present(scope_key, part, store_fp, dim)
+    path = _cached_part_if_present(scope_key, part, store_fp, len(live_local), dim)
     if path is not None:
         return path
-    safe = scope_key
-    root = os.path.join(_dense_cache_dir(), safe, (store_fp or "nofp")[:16])
-    path = os.path.join(root, part["filename"])
-    expected = int(part["rows"]) * dim * 2
+    root, path = _cache_file(scope_key, part, store_fp)
     os.makedirs(root, exist_ok=True)
     t0 = time.perf_counter()
-    buf = _fetch_part_bytes(part["filename"])
-    if len(buf) != expected:
-        raise OSError(
-            f"[DENSE] {part['filename']}: downloaded {len(buf)} bytes, "
-            f"expected {expected} ({part['rows']} rows x dim {dim})"
-        )
     tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "wb") as fh:
-        fh.write(buf)
+        _fetch_live_rows(part["filename"], live_local, dim, fh)
+    size = os.path.getsize(tmp)
+    if size != len(live_local) * dim * 2:
+        os.remove(tmp)
+        raise OSError(
+            f"[DENSE] {part['filename']}: fetched {size} bytes, expected "
+            f"{len(live_local) * dim * 2} ({len(live_local)} rows x dim {dim})"
+        )
     os.replace(tmp, path)
     logger.info(
-        f"[DENSE] cached {part['filename']} locally "
-        f"({len(buf) / 1e6:.0f} MB in {time.perf_counter() - t0:.1f}s)"
+        f"[DENSE] cached {len(live_local):,} current rows of {part['filename']} locally "
+        f"({size / 1e6:.0f} MB in {time.perf_counter() - t0:.1f}s)"
     )
-    # Evict other fingerprints' parts for this model: the store moved on, and
+    # Evict other fingerprints' files for this scope: the store moved on, and
     # the cache lives in memory-backed /tmp on Cloud Run.
-    model_root = os.path.join(_dense_cache_dir(), safe)
+    model_root = os.path.join(_dense_cache_dir(), scope_key)
     for entry in os.listdir(model_root):
         if entry != os.path.basename(root):
             shutil.rmtree(os.path.join(model_root, entry), ignore_errors=True)
@@ -777,9 +924,10 @@ def read_vectors(
     Local mode memory-maps each part (RSS = touched pages); GCS mode issues
     coalesced ranged reads — adjacent requested rows whose byte gap is at most
     ``coalesce_bytes`` share one request, over-reading the gap — unless
-    ``local_cache`` is set, in which case each touched part is downloaded
-    whole into the per-machine cache once and memory-mapped like local mode
-    (see :func:`_cached_part_path`; for dense, many-part reads only).
+    ``local_cache`` is set, in which case each touched part's current rows
+    are fetched into the per-machine cache once and memory-mapped (see
+    :func:`_cached_part_path`; for dense, many-part reads of current rows
+    only).
 
     Args:
         model: Embedding model id.
@@ -788,7 +936,7 @@ def read_vectors(
             ``doc_variant`` says which variant's parts these are).
         dtype: Output dtype (vectors are stored float16).
         coalesce_bytes: GCS-mode gap threshold.
-        local_cache: GCS mode: serve parts from the whole-part cache.
+        local_cache: GCS mode: serve parts from the current-rows cache.
 
     Returns:
         ``(len(rows), dim)`` array of ``dtype``, aligned to ``rows`` order.
@@ -822,15 +970,29 @@ def read_vectors(
 
         primary, _, mode, _ = data_io.resolve_paths(STORE_LOCATION, part["filename"])
         if mode == "gcs" and local_cache:
-            # A warm part is free; a cold one is only worth downloading whole
-            # when this call wants a real share of it (CACHE_MIN_PART_DENSITY).
-            warm = _cached_part_if_present(scope_key, part, index.store_fp, dim)
-            wanted_share = len(local) / max(1, int(part["rows"]))
-            if warm is not None or wanted_share >= CACHE_MIN_PART_DENSITY:
-                primary = warm or _cached_part_path(scope_key, part, index.store_fp, dim)
-                mode = "local"
-            else:
-                sparse_skipped += 1
+            # A warm part is free; a cold one is only worth caching when this
+            # call wants a real share of it (CACHE_MIN_PART_DENSITY). The cache
+            # holds the part's current rows only, so a row is found by its
+            # place among them.
+            live = index.live_rows_in(int(starts[part_i]), int(ends[part_i])) - starts[part_i]
+            at = np.searchsorted(live, local)
+            cached_ok = len(live) > 0 and bool(
+                (at < len(live)).all() and (live[np.minimum(at, len(live) - 1)] == local).all()
+            )
+            warm = (
+                _cached_part_if_present(scope_key, part, index.store_fp, len(live), dim)
+                if cached_ok
+                else None
+            )
+            wanted_share = len(local) / max(1, len(live))
+            if cached_ok and (warm is not None or wanted_share >= CACHE_MIN_PART_DENSITY):
+                path = warm or _cached_part_path(scope_key, part, index.store_fp, live, dim)
+                mm = np.memmap(path, dtype=np.float16, mode="r", shape=(len(live), dim))
+                out[dest] = mm[at]
+                del mm
+                pos = stop
+                continue
+            sparse_skipped += 1
         if mode == "gcs":
             _read_part_ranged(part["filename"], local, dest, out, row_bytes, dim, coalesce_bytes)
         else:
@@ -841,7 +1003,7 @@ def read_vectors(
     if sparse_skipped:
         logger.info(
             f"[DENSE] {model}: {sparse_skipped} part(s) read by range instead of "
-            f"cached whole (each wanted <{CACHE_MIN_PART_DENSITY:.0%} of its rows)."
+            f"cached (each wanted <{CACHE_MIN_PART_DENSITY:.0%} of its rows)."
         )
     return out
 

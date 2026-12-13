@@ -1223,6 +1223,12 @@ Design points:
   video first annotated by a second machine), the next refresh embeds it
   again. Readers take the newest vector of each video; the older row stays
   in its shard, leaves the dense index, and is taken out of the corpus mean.
+  Text stores keep their older rows (they cost money to make again). A mix
+  store keeps one row per video: once every video has a current mix row,
+  `embedding_mix.retire_superseded()` deletes the shards whose rows are all
+  superseded, after copying the current rows out of shards that hold both,
+  and the dense store drops a retired shard's part without a rebuild
+  ([decision 0035](decisions/0035-memory-does-not-grow-with-the-corpus.md)).
 - `build_niche_map` consumes only the active model's vectors, writes
   provenance to `recoded/video_map_meta.json` (`embedding_model` / `dim` /
   `naming_mode` / …), and **micro-niche naming degrades to deterministic
@@ -1291,6 +1297,16 @@ redrawing it and ~150/150 micro-niche names carry over without a Gemini naming
 pass. `reset_labels`, a missing previous map, a changed micro-niche count or a
 micro-niche with under five surviving members cold-start instead.
 
+The map never holds every video's full vector. It reads the dense store in
+batches, twice: the first pass sums the length-1 vectors (for typicality)
+and gathers a fixed sample of 200,000 videos chosen by a hash of the video id,
+from which the PCA(50) is learned; the second reduces every video to its 50
+numbers and scores its typicality. Typicality and the centring are exact;
+only the PCA directions come from the sample. Its peak memory grows with the
+corpus by the 50 numbers a video, and `tests/unit/test_memory_scaling.py`
+fails if it grows by more
+([decision 0035](decisions/0035-memory-does-not-grow-with-the-corpus.md)).
+
 The micro-niche map's fingerprint for study-cache freshness is a hash over its
 `(item_id, niche)` pairs, not a file stat: `build_niche_map` rewrites the
 parquet on every run (fresh 2D coordinates, a new `built_at`), so a stat
@@ -1349,11 +1365,12 @@ value, and the `niche*` columns and keys.
   is unavailable), and every link logs a `[TIMING] sessions_link` line
   splitting its time into load / vectors / segment. The worker count never
   changes the rows.
-- **Vector cache.** On a hosted deployment the links cache the dense
-  embedding parts whole on the task-runner instance (`[sessions]
+- **Vector cache.** On a hosted deployment the links cache the current
+  rows of each dense embedding part on the task-runner instance (`[sessions]
   vector_cache`, memory-backed `/tmp`, keyed by store fingerprint) — a
   batch's scattered rows otherwise cost a near-whole read of the store per
-  link.
+  link. Rows a newer vector superseded are never cached, so the cache is one
+  vector per video however often vectors were made again.
 - **Triggers.** A sessions refresh is chained automatically after every
   study save (`pipeline_remaining`, `skip_if_busy` keeps it off the toes of a
   sessions run already in flight); that is a plain chain rather than a

@@ -14,10 +14,17 @@ Consumes the dense embeddings written by :mod:`fyp.analysis.embeddings` and prod
     * ``recoded/video_map_meta.json`` — build provenance (embedding model/dim,
       vector count, naming mode, build timestamp).
 
-Pipeline: load raw vectors (active embedding backend's model only) →
-mean-centre → L2-normalise → PCA(50) → MiniBatchKMeans (every video gets a
+Pipeline: read raw vectors from the dense store (active embedding backend's
+model only) in batches → mean-centre → L2-normalise → PCA(50) learned on a
+fixed sample of videos chosen by id → MiniBatchKMeans (every video gets a
 niche) → t-SNE on a sample (the visual map) → niche naming from
 centroid-nearest exemplars, with a dedupe pass so every niche label is unique.
+
+No step holds every video's full vector at once (decision 0035). Two batched
+passes go over the store: the first sums the length-1 vectors (for typicality)
+and gathers the PCA sample, the second reduces every video to its 50 numbers
+and scores its typicality. Only the 50 numbers a video are kept, so the map's
+peak memory grows with the corpus by those 50 numbers alone.
 
 Niche naming uses Gemini when it is configured; otherwise it degrades to
 deterministic term-based labels (the top c-TF-IDF terms), so a fully-local
@@ -29,6 +36,7 @@ backend's model instead — the ``_ask``/``ask_fn`` seam in ``_name_niches`` /
 
 import hashlib
 import re
+import time
 from collections.abc import Callable
 
 import numpy as np
@@ -42,6 +50,7 @@ from sklearn.manifold import TSNE
 from sklearn.neighbors import NearestNeighbors
 from sklearn.preprocessing import normalize
 
+import fyp.analysis.embedding_store as embedding_store
 import fyp.analysis.embeddings as embeddings
 import fyp.core.data_io as data_io
 import fyp.core.gemini_client as gemini_client
@@ -65,6 +74,14 @@ MAP_META_FILE = "video_map_meta.json"
 DEFAULT_N_NICHES = 150
 DEFAULT_MAP_SAMPLE = 30000
 DEFAULT_PCA_DIM = 50
+# The PCA reduction is learned from at most this many videos, chosen by a hash
+# of the video id (the same video is always in or out), then applied to every
+# video batch by batch. With 50 directions and 200,000 videos the sampling
+# error is far below the differences between niches (decision 0035).
+DEFAULT_PCA_SAMPLE = 200_000
+# Videos read from the dense store per batch (at 2,816 numbers a video, one
+# batch is about 370 MB as float32).
+MAP_READ_BATCH = 32_768
 
 # Minimum share of a fresh cluster's members that must overlap a previous
 # cluster for that cluster to inherit the previous id/name (see
@@ -187,6 +204,167 @@ def _reduce(matrix: np.ndarray, pca_dim: int) -> np.ndarray:
     pca_dim = min(pca_dim, centred.shape[1], centred.shape[0])
     pca = PCA(n_components=pca_dim, svd_solver="randomized", random_state=0)
     return pca.fit_transform(centred).astype(np.float32)
+
+
+def pca_sample_mask(item_ids, sample_size: int) -> np.ndarray:
+    """Which videos the PCA is learned from: the ``sample_size`` lowest id hashes.
+
+    The hash is of the video id alone, so the same video is in or out whatever
+    order the store returns it in, and the same corpus always gives the same
+    sample. As the corpus grows the cut-off moves and the sample is redrawn
+    from the larger corpus.
+
+    Args:
+        item_ids: The video ids.
+        sample_size: How many to take; at least the whole corpus means all.
+
+    Returns:
+        A boolean mask aligned with ``item_ids``.
+    """
+    n = len(item_ids)
+    if sample_size >= n:
+        return np.ones(n, dtype=bool)
+    keys = np.fromiter(
+        (
+            int.from_bytes(hashlib.blake2b(str(i).encode("utf-8"), digest_size=8).digest(), "big")
+            for i in item_ids
+        ),
+        dtype=np.uint64,
+        count=n,
+    )
+    mask = np.zeros(n, dtype=bool)
+    mask[np.argpartition(keys, sample_size - 1)[:sample_size]] = True
+    return mask
+
+
+def _unit(matrix: np.ndarray) -> np.ndarray:
+    """Rows scaled to length 1 (zero rows stay zero), float32."""
+    return normalize(matrix).astype(np.float32, copy=False)
+
+
+def reduce_batched(
+    n: int,
+    read_batch: Callable[[np.ndarray], np.ndarray],
+    corpus_mean: np.ndarray,
+    sample: np.ndarray,
+    pca_dim: int,
+    batch_size: int = MAP_READ_BATCH,
+    log: Callable[[str], None] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """The map's reduction and typicality, holding one batch of full vectors at a time.
+
+    The batched counterpart of :func:`_reduce` plus :func:`_typicality`, with
+    one difference: the PCA is learned from the ``sample`` videos only, then
+    applied to all. Centring uses the exact corpus mean, and typicality is
+    exact (two passes: the first sums the length-1 vectors, the second
+    scores against their mean direction).
+
+    Args:
+        n: Number of videos.
+        read_batch: Returns the raw ``(len(positions), dim)`` vectors of the
+            videos at the given positions (sorted, ascending).
+        corpus_mean: The ``(dim,)`` mean of the raw vectors over all videos.
+        sample: Boolean mask of the videos the PCA is learned from.
+        pca_dim: Target PCA dimensionality.
+        batch_size: Videos per read.
+        log: Optional progress logger.
+
+    Returns:
+        ``(reduced, typicality)``: ``(n, pca_dim)`` float32 and ``(n,)`` float32.
+    """
+    mean = np.asarray(corpus_mean, dtype=np.float32)
+    dim = int(mean.shape[0])
+    n_sample = int(sample.sum())
+    sample_vectors = np.empty((n_sample, dim), dtype=np.float32)
+    unit_sum = np.zeros(dim, dtype=np.float64)
+    filled = 0
+    t0 = time.perf_counter()
+
+    # Pass 1: the sum of the length-1 vectors, and the sample, centred and at
+    # length 1 as _reduce makes them.
+    for start in range(0, n, batch_size):
+        pos = np.arange(start, min(n, start + batch_size))
+        raw = read_batch(pos)
+        unit_sum += _unit(raw).sum(axis=0, dtype=np.float64)
+        in_sample = sample[pos]
+        k = int(in_sample.sum())
+        if k:
+            sample_vectors[filled : filled + k] = _unit(raw[in_sample] - mean)
+            filled += k
+        del raw
+    if log is not None:
+        log(
+            f"Map pass 1: {n:,} videos read, PCA sample {n_sample:,} "
+            f"({time.perf_counter() - t0:.0f}s)."
+        )
+
+    pca_dim = min(pca_dim, dim, max(1, n_sample))
+    pca = PCA(n_components=pca_dim, svd_solver="randomized", random_state=0)
+    pca.fit(sample_vectors)
+    del sample_vectors
+
+    mean_dir = unit_sum / max(1, n)
+    norm = float(np.linalg.norm(mean_dir))
+    mean_dir = (mean_dir / norm).astype(np.float32) if norm > 0 else None
+
+    # Pass 2: every video's 50 numbers and its typicality.
+    reduced = np.empty((n, pca_dim), dtype=np.float32)
+    typicality = np.zeros(n, dtype=np.float32)
+    t1 = time.perf_counter()
+    for start in range(0, n, batch_size):
+        stop = min(n, start + batch_size)
+        raw = read_batch(np.arange(start, stop))
+        if mean_dir is not None:
+            typicality[start:stop] = _unit(raw) @ mean_dir
+        raw -= mean
+        reduced[start:stop] = pca.transform(_unit(raw)).astype(np.float32, copy=False)
+        del raw
+    if log is not None:
+        log(f"Map pass 2: {n:,} videos reduced ({time.perf_counter() - t1:.0f}s).")
+    return reduced, typicality
+
+
+def load_reduced(
+    model: str,
+    pca_dim: int = DEFAULT_PCA_DIM,
+    pca_sample: int = DEFAULT_PCA_SAMPLE,
+    batch_size: int = MAP_READ_BATCH,
+    reporter=None,
+    log: Callable[[str], None] | None = None,
+) -> tuple[list[str], np.ndarray, np.ndarray, int]:
+    """Every video's reduced vector and typicality, read from the dense store in batches.
+
+    Args:
+        model: Embedding model id (the variant is the one readers get).
+        pca_dim: Target PCA dimensionality.
+        pca_sample: Videos the PCA is learned from.
+        batch_size: Videos per read.
+        reporter: Optional status reporter (dense-store build progress).
+        log: Optional progress logger.
+
+    Returns:
+        ``(item_ids, reduced, typicality, dim)``, ids sorted; empty arrays and
+        ``dim`` 0 when the store holds nothing for the model.
+    """
+    embedding_store.ensure_dense_store(model, reporter=reporter)
+    index = embedding_store.load_index(model)
+    if index is None or len(index.ids) == 0:
+        return [], np.empty((0, pca_dim), np.float32), np.empty(0, np.float32), 0
+    item_ids = index.ids.to_pylist()
+    mean, _, _ = embedding_store.get_corpus_mean(model, reporter=reporter)
+    # Read in row order, so each batch is a contiguous stretch of the parts.
+    order = np.argsort(index.rows, kind="stable")
+    item_ids = [item_ids[i] for i in order]
+    rows = index.rows[order].astype(np.int64)
+
+    def _read(pos: np.ndarray) -> np.ndarray:
+        return embedding_store.read_vectors(model, rows[pos], index)
+
+    sample = pca_sample_mask(item_ids, pca_sample)
+    reduced, typicality = reduce_batched(
+        len(item_ids), _read, mean, sample, pca_dim, batch_size=batch_size, log=log
+    )
+    return item_ids, reduced, typicality, int(index.dim)
 
 
 def _typicality(matrix: np.ndarray) -> np.ndarray:
@@ -766,6 +944,7 @@ def build_niche_map(
     pca_dim: int = DEFAULT_PCA_DIM,
     reset_labels: bool = False,
     reporter=None,
+    pca_sample: int = DEFAULT_PCA_SAMPLE,
 ) -> dict:
     """Cluster the embedding store and persist the niche map + metadata.
 
@@ -773,6 +952,7 @@ def build_niche_map(
         n_niches: Number of MiniBatchKMeans micro-genres.
         map_sample: Max videos projected to 2D for the visual map.
         pca_dim: PCA dimensionality used for clustering and projection.
+        pca_sample: Videos the PCA reduction is learned from (chosen by id).
         reset_labels: When True, regenerate every niche name from scratch via
             Gemini instead of carrying stable names forward from the previous
             build. Cluster ids stay aligned to the previous build either way.
@@ -790,8 +970,12 @@ def build_niche_map(
 
     embed_backend = embeddings.active_embedding_backend()
     embed_model = embed_backend.model_id()
-    _log(f"Loading embedding store (model={embed_model})...")
-    item_ids, matrix = embeddings.load_embeddings(reporter=reporter, model=embed_model)
+    _log(f"Reading the embedding store in batches (model={embed_model})...")
+    if reporter is not None:
+        reporter.update_progress(20, "Reducing (PCA)...")
+    item_ids, reduced, typicality, vector_dim = load_reduced(
+        embed_model, pca_dim=pca_dim, pca_sample=pca_sample, reporter=reporter, log=_log
+    )
     if len(item_ids) == 0:
         _log(
             f"Embedding store holds no vectors for {embed_model}; nothing to map. "
@@ -799,15 +983,7 @@ def build_niche_map(
             "empty store for the new model)."
         )
         return {"videos": 0, "niches": 0, "mapped": 0}
-    _log(f"Loaded {len(item_ids):,} embeddings ({matrix.shape[1]}d).")
-
-    if reporter is not None:
-        reporter.update_progress(20, "Reducing (PCA)...")
-    reduced = _reduce(matrix, pca_dim)
-    # Computed on the raw vectors, before PCA: _reduce centres and normalises,
-    # which puts every video the same distance from the origin and destroys
-    # exactly the signal this measures.
-    typicality = _typicality(matrix)
+    _log(f"Reduced {len(item_ids):,} embeddings ({vector_dim}d) to {reduced.shape[1]} numbers.")
 
     if reporter is not None:
         reporter.update_progress(35, f"Clustering into {n_niches} micro-niches...")
@@ -1069,7 +1245,8 @@ def build_niche_map(
         "niche_changed": int(niche_changed),
         "new_videos": int(new_videos),
         "cold_start": bool(cold_start),
-        "dim": int(matrix.shape[1]),
+        "dim": int(vector_dim),
+        "pca_sample": int(min(pca_sample, n)),
         "n_vectors": int(n),
         "naming_mode": naming_mode,
         "built_at": pd.Timestamp.now(tz="UTC").isoformat(),

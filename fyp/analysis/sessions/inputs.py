@@ -192,39 +192,13 @@ def load_corpus_mean(model: str) -> np.ndarray | None:
     return embedding_store.load_corpus_mean(model)
 
 
-def load_directional_store(model: str, reporter=None) -> tuple[dict, np.ndarray, int]:
-    """Load one model's embedding store as in-place directional float32 vectors.
-
-    Loads the raw store, computes the corpus mean over exactly these vectors
-    (persisting it for provenance), then corpus-mean-centres and L2-normalises
-    in place — the shared geometry pipeline of :mod:`fyp.analysis.entropy_metrics`.
-
-    Args:
-        model: Embedding model id to load (never mix models in one matrix).
-        reporter: Optional status reporter for shard-load progress.
-
-    Returns:
-        ``(id_to_idx, U, count)`` where ``U`` is an ``(n, d)`` float32 array of
-        directional vectors, ``id_to_idx`` maps item_id to its row, and
-        ``count`` is the number of vectors loaded.
-    """
-    ids, mat = embeddings.load_embeddings(reporter=reporter, model=model)
-    if len(ids) == 0:
-        return {}, mat, 0
-    mat = mat.astype(np.float32, copy=False)
-    mean = mat.mean(axis=0, dtype=np.float64)
-    save_corpus_mean(model, mean, len(ids))
-    _directionalise(mat, mean)
-    return {iid: i for i, iid in enumerate(ids)}, mat, len(ids)
-
-
 # The in-place float32 centring the build uses lives in entropy_metrics so that
 # analysis code outside the Hub can import it without the storage stack.
 _directionalise = entropy_metrics.directionalise
 
 
 def vector_cache_enabled() -> bool:
-    """``[sessions] vector_cache`` — whole-part caching for the batch build.
+    """``[sessions] vector_cache`` — current-rows caching for the batch build.
 
     Off by config only; the read-side callers (the tab's context-vector
     lookups on the web service) never use the cache — they fetch a handful
@@ -242,7 +216,7 @@ def load_directional_block(
 ) -> tuple[dict, np.ndarray]:
     """Directional vectors for one batch of item ids, from the dense sidecar.
 
-    The batch-scoped counterpart of :func:`load_directional_store`: identical
+    The batch-scoped read of the directional vectors: the shared
     maths (centre on the **global** ``corpus_mean``, then L2-normalise), but
     only the requested rows are ever resident. Ids without a stored vector
     are simply absent from the returned map — exactly how the full-store
@@ -255,7 +229,7 @@ def load_directional_block(
             mean silently changes every distance; see the module docstring).
         index: The model's :class:`~fyp.analysis.embedding_store.DenseIndex`
             (None loads it, or yields an empty block when no store exists).
-        local_cache: Serve the dense parts from the per-machine whole-part
+        local_cache: Serve the dense parts from the per-machine current-rows
             cache (batch builds only — see
             :func:`embedding_store.read_vectors`).
 

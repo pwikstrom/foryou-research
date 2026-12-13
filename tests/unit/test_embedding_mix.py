@@ -308,3 +308,122 @@ def test_stored_source_times_are_read_exactly():
         -1,
     ]
     assert embedding_mix._as_ns(pd.Series([ns, ns + 1], dtype="int64")).tolist() == [ns, ns + 1]
+
+
+# ---- one row per video (decision 0035) ------------------------------------------
+
+
+def _mix_rows():
+    """item_id per stored mix row, over every mix shard."""
+    ids = []
+    for shard in embeddings._list_shards("b1e1mix"):
+        df = data_io.load_parquet_selective(
+            storage_location="recoded", filename=shard, columns=["item_id"]
+        )
+        ids += df["item_id"].astype(str).tolist()
+    return sorted(ids)
+
+
+def test_remakes_leave_one_row_per_video(store, monkeypatch):
+    from fyp.analysis import embedding_store
+    from fyp.core.fyp_config import fyp_cf
+
+    _save_tables(["a", "b", "c"])
+    _rows_file(
+        "1", [("a", "picture", "ex_pic"), ("b", "picture", "ex_pic"), ("a", "sound", "ex_snd")]
+    )
+    _run_until_quiet()
+    embeddings._active_cache.clear()
+    assert _mix_rows() == ["a", "b", "c"]
+    dense = embedding_store.ensure_dense_store(MODEL, doc_variant="b1e1mix")
+    first_part = dense["parts"][0]
+
+    # A late sound remakes c only: c's old row sits in a shard with current
+    # rows of a and b, which are copied out before that shard goes.
+    _rows_file("2", [("c", "sound", "ex_snd")], seed=5)
+    assert embeddings.embed_pending()["embedded"] == 1
+    assert _mix_rows() == ["a", "b", "c"]
+    text_rows = sum(
+        len(
+            data_io.load_parquet_selective(
+                storage_location="recoded", filename=s, columns=["item_id"]
+            )
+        )
+        for s in embeddings._list_shards("b1e1")
+    )
+    assert text_rows == 3  # text stores are never touched
+
+    # A new share remakes every video; the older set is retired.
+    monkeypatch.setitem(fyp_cf["embedding"], "picture_share", 0.2)
+    assert embeddings.embed_pending()["embedded"] == 3
+    assert _mix_rows() == ["a", "b", "c"]
+    ids, matrix = embeddings.load_embeddings(model=MODEL, doc_variant="b1e1mix")
+    assert sorted(ids) == ["a", "b", "c"]
+
+    # The dense store follows without a rebuild: its first part is retired,
+    # not rewritten, and it serves the same vectors the shards hold.
+    after = embedding_store.ensure_dense_store(MODEL, doc_variant="b1e1mix")
+    assert first_part["filename"] in [r["filename"] for r in after["retired_parts"]]
+    assert after["n_live"] == 3
+    index = embedding_store.load_index(MODEL, "b1e1mix")
+    rows, found = index.lookup(ids)
+    assert found.all()
+    np.testing.assert_array_equal(embedding_store.read_vectors(MODEL, rows, index), matrix)
+
+
+def test_a_retirement_stopped_half_way_leaves_both_rows(store, monkeypatch):
+    from fyp.core.fyp_config import fyp_cf
+
+    _save_tables(["a", "b", "c"])
+    _rows_file("1", [(i, "picture", "ex_pic") for i in "abc"])
+    monkeypatch.setattr(embedding_mix, "MIX_BATCH", 2)  # two shards per set
+    for _ in range(6):
+        embeddings.embed_pending(batch_size=2)
+    assert len(embeddings._list_shards("b1e1mix")) == 2
+    before = _mix_rows()
+    assert before == ["a", "b", "c"]
+
+    real_remove = data_io.remove
+    calls = []
+
+    def _drop(*args, **kw):
+        calls.append(kw.get("filename"))
+        if len(calls) == 1:
+            real_remove(*args, **kw)  # the first deletion lands
+            return None
+        raise ConnectionError("connection dropped")
+
+    monkeypatch.setitem(fyp_cf["embedding"], "picture_share", 0.2)
+    monkeypatch.setattr(data_io, "remove", _drop)
+    for _ in range(4):
+        embeddings.embed_pending(batch_size=2)
+    rows = _mix_rows()
+    assert set(rows) == {"a", "b", "c"}  # every video still has a row
+    assert len(rows) > 3  # and the older set is not all gone
+    ids, _ = embeddings.load_embeddings(model=MODEL, doc_variant="b1e1mix")
+    assert sorted(ids) == ["a", "b", "c"]
+
+    # Connection back: the next call finishes the job.
+    monkeypatch.setattr(data_io, "remove", real_remove)
+    assert embedding_mix.retire_superseded(MODEL, "b1e1mix")["retired"] >= 1
+    assert _mix_rows() == ["a", "b", "c"]
+
+
+def test_shards_holding_the_same_rows_never_both_go(store):
+    """Two shards with the same rows at the same time: exactly one stays."""
+    _save_tables(["a", "b"])
+    _rows_file("1", [("a", "picture", "ex_pic"), ("b", "picture", "ex_pic")])
+    _run_until_quiet()
+    (shard,) = embeddings._list_shards("b1e1mix")
+    df = data_io.load_parquet_selective(storage_location="recoded", filename=shard)
+    twin = shard.replace(".parquet", "_twin.parquet")
+    data_io.save_parquet(df=df, storage_location="recoded", filename=twin)
+
+    out = embedding_mix.retire_superseded(MODEL, "b1e1mix")
+    assert out["retired"] == 1 and out["kept"] == 1
+    assert _mix_rows() == ["a", "b"]
+
+
+def test_text_stores_are_never_retired(store):
+    with pytest.raises(ValueError):
+        embedding_mix.retire_superseded(MODEL, "b1e1")

@@ -130,6 +130,75 @@ def test_mutated_shard_triggers_full_rebuild(store):
     assert found.all()
 
 
+def _part_files(store):
+    return sorted(p.name for p in store.iterdir() if p.name.startswith("embedding_dense__"))
+
+
+def test_retired_shard_leaves_without_a_rebuild(store, monkeypatch):
+    """A vanished shard whose rows were all superseded drops its part, nothing else.
+
+    The joined-vector store retires such shards (decision 0035); the dense
+    store must not answer with a full rebuild. The part file stays for the
+    grace period, for readers still holding the older index.
+    """
+    mat1, mat2 = _rand(2, 20), _rand(3, 21)
+    old = _write_shard(["dup", "u1"], mat1)
+    embedding_store.ensure_dense_store(MODEL)
+    _write_shard(["dup", "u1", "u2"], mat2)
+    before = embedding_store.ensure_dense_store(MODEL)
+    assert before["n_live"] == 3 and len(before["parts"]) == 2
+    kept_part = before["parts"][1]
+
+    data_io.remove(storage_location="recoded", filename=old)
+    after = embedding_store.ensure_dense_store(MODEL)
+    assert after["parts"] == [kept_part]  # the newer part kept its rows, no rewrite
+    assert after["n_rows"] == 5 and after["n_live"] == 3
+    assert [r["filename"] for r in after["retired_parts"]] == [before["parts"][0]["filename"]]
+    assert len(_part_files(store)) == 2  # still there for the grace period
+
+    index = embedding_store.load_index(MODEL)
+    rows, found = index.lookup(["dup", "u1", "u2"])
+    assert found.all()
+    got = embedding_store.read_vectors(MODEL, rows, index)
+    np.testing.assert_array_equal(got, mat2.astype(np.float32))
+    mean, _, _ = embedding_store.get_corpus_mean(MODEL)
+    np.testing.assert_allclose(mean, mat2.astype(np.float64).mean(axis=0), atol=1e-6)
+
+    # After the grace period the file goes, without touching anything else.
+    monkeypatch.setattr(embedding_store, "RETIRED_PART_GRACE_S", 0)
+    final = embedding_store.ensure_dense_store(MODEL)
+    assert final["retired_parts"] == [] and final["parts"] == [kept_part]
+    assert _part_files(store) == [kept_part["filename"]]
+
+
+def test_a_new_part_never_reuses_a_retired_parts_name(store):
+    mat1, mat2 = _rand(2, 22), _rand(2, 23)
+    old = _write_shard(["a", "b"], mat1)
+    embedding_store.ensure_dense_store(MODEL)
+    _write_shard(["a", "b", "c"], _rand(3, 24))
+    embedding_store.ensure_dense_store(MODEL)
+    data_io.remove(storage_location="recoded", filename=old)
+    m = embedding_store.ensure_dense_store(MODEL)
+    _write_shard(["d", "e"], mat2)
+    m = embedding_store.ensure_dense_store(MODEL)
+    names = [p["filename"] for p in m["parts"]] + [r["filename"] for r in m["retired_parts"]]
+    assert len(names) == len(set(names))
+
+
+def test_vanished_shard_holding_current_rows_rebuilds(store):
+    first = _write_shard(["x1", "x2"], _rand(2, 25))
+    _write_shard(["x3"], _rand(1, 26))
+    embedding_store.ensure_dense_store(MODEL)
+    data_io.remove(storage_location="recoded", filename=first)
+
+    manifest = embedding_store.ensure_dense_store(MODEL)
+    assert manifest["n_rows"] == 1 and manifest["n_live"] == 1
+    index = embedding_store.load_index(MODEL)
+    _, found = index.lookup(["x1", "x2", "x3"])
+    assert list(found) == [False, False, True]
+    assert len(_part_files(store)) == 1  # no orphaned parts
+
+
 def test_corpus_mean_matches_full_matrix_and_fingerprint_gates(store):
     ids = [f"c{i}" for i in range(40)]
     mat = _rand(40, 7)
@@ -196,7 +265,7 @@ def test_ranged_read_path_matches_memmap(store, monkeypatch):
 
 
 def test_local_part_cache_matches_memmap_and_downloads_once(store, monkeypatch, tmp_path):
-    """GCS mode + local_cache: parts are fetched whole once, then memmapped."""
+    """GCS mode + local_cache: current rows are fetched once, then memmapped."""
     ids = [f"c{i:03d}" for i in range(48)]
     mat = _rand(48, 11)
     _write_shard(ids, mat)
@@ -216,13 +285,24 @@ def test_local_part_cache_matches_memmap_and_downloads_once(store, monkeypatch, 
 
     fetches: list[str] = []
 
-    def _fetch(filename):
+    real_fetch = embedding_store._fetch_live_rows
+
+    def _fetch(filename, live_local, dim, fh):
         fetches.append(filename)
-        with open(real_resolve(embedding_store.STORE_LOCATION, filename)[0], "rb") as f:
-            return f.read()
+        return real_fetch(filename, live_local, dim, fh)
+
+    def _local_ranges(storage_location="cache", filename="", ranges=None, **kw):
+        path = real_resolve(storage_location, filename)[0]
+        out = []
+        with open(path, "rb") as f:
+            for off, length in ranges:
+                f.seek(off)
+                out.append(f.read(length))
+        return out
 
     monkeypatch.setattr(data_io, "resolve_paths", _fake_resolve)
-    monkeypatch.setattr(embedding_store, "_fetch_part_bytes", _fetch)
+    monkeypatch.setattr(data_io, "read_byte_ranges", _local_ranges)
+    monkeypatch.setattr(embedding_store, "_fetch_live_rows", _fetch)
     monkeypatch.setenv("FYP_DENSE_CACHE_DIR", str(tmp_path / "dense_cache"))
     # A leftover directory from an older store fingerprint must be evicted.
     stale = tmp_path / "dense_cache" / embedding_store._safe_model(MODEL) / "0000stalefp"
@@ -240,7 +320,7 @@ def test_local_part_cache_matches_memmap_and_downloads_once(store, monkeypatch, 
 
     # A truncated cached file is not trusted: it is re-fetched.
     cached = tmp_path / "dense_cache" / embedding_store._safe_model(MODEL)
-    part_file = next(cached.rglob("*.f16"))
+    part_file = next(cached.rglob("*.live"))
     part_file.write_bytes(part_file.read_bytes()[:-2])
     embedding_store.read_vectors(MODEL, rows, index, local_cache=True)
     assert len(fetches) == len(index.parts) + 1
@@ -272,10 +352,11 @@ def test_sparse_request_skips_the_whole_part_cache(store, monkeypatch, tmp_path)
     fetches: list[str] = []
     ranged: list[str] = []
 
-    def _fetch(filename):
+    real_fetch = embedding_store._fetch_live_rows
+
+    def _fetch(filename, live_local, dim, fh):
         fetches.append(filename)
-        with open(real_resolve(embedding_store.STORE_LOCATION, filename)[0], "rb") as f:
-            return f.read()
+        return real_fetch(filename, live_local, dim, fh)
 
     def _local_ranges(storage_location="cache", filename="", ranges=None, **kw):
         ranged.append(filename)
@@ -289,7 +370,7 @@ def test_sparse_request_skips_the_whole_part_cache(store, monkeypatch, tmp_path)
 
     monkeypatch.setattr(data_io, "resolve_paths", _fake_resolve)
     monkeypatch.setattr(data_io, "read_byte_ranges", _local_ranges)
-    monkeypatch.setattr(embedding_store, "_fetch_part_bytes", _fetch)
+    monkeypatch.setattr(embedding_store, "_fetch_live_rows", _fetch)
     monkeypatch.setenv("FYP_DENSE_CACHE_DIR", str(tmp_path / "dense_cache"))
 
     one_row, found = index.lookup(["s005"])
@@ -303,18 +384,19 @@ def test_sparse_request_skips_the_whole_part_cache(store, monkeypatch, tmp_path)
     assert fetches == [], "a sparse request must not download the part whole"
     assert len(ranged) == 1
 
-    # Dense enough (threshold at zero): the part is cached whole.
+    # Dense enough (threshold at zero): the part's current rows are cached
+    # (fetched by range once, in slices).
     monkeypatch.setattr(embedding_store, "CACHE_MIN_PART_DENSITY", 0.0)
     got = embedding_store.read_vectors(MODEL, one_row, index, local_cache=True)
     np.testing.assert_array_equal(got, expected)
     assert len(fetches) == 1
-    assert len(ranged) == 1  # unchanged
+    assert len(ranged) == 2  # the one fetch
 
     # Warm part beats any density rule: same sparse request, served from cache.
     monkeypatch.setattr(embedding_store, "CACHE_MIN_PART_DENSITY", 1.0)
     got = embedding_store.read_vectors(MODEL, one_row, index, local_cache=True)
     np.testing.assert_array_equal(got, expected)
-    assert len(fetches) == 1 and len(ranged) == 1, (
+    assert len(fetches) == 1 and len(ranged) == 2, (
         "an already-cached part must be memmapped, not re-fetched or ranged"
     )
 

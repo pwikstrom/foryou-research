@@ -12,6 +12,18 @@ public version. Entries below describe the Hub as it stands at that release.
 
 ### Changed
 
+- **The map and the sessions no longer hold every video's vector at once.**
+  The map learns its 50-number reduction from a fixed sample of 200,000
+  videos chosen by video id and reads the vector store in batches, keeping
+  only the 50 numbers a video; typicality stays exact. The joined text,
+  picture and sound vectors keep one row per video: when they are made again,
+  the older rows are deleted once the new ones are complete and read back.
+  The sessions' vector cache keeps only each video's current vector. Peak
+  memory now stays roughly flat as the corpus grows, and a test fails if it
+  does not. Micro-niches after the next map refresh can differ slightly from
+  a full-corpus reduction (see
+  [decision 0035](docs/decisions/0035-memory-does-not-grow-with-the-corpus.md)).
+
 - **Videos are embedded from a new text.** The text each video's vector is
   built from now has nine lines instead of seven: a Symbols/brands line and a
   People line (main gender and main ethnicity, left out when unknown) follow

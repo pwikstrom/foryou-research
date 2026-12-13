@@ -77,7 +77,6 @@ from fyp.analysis.sessions.inputs import (  # noqa: F401
     enrichment_id_sets,
     load_corpus_mean,
     load_directional_block,
-    load_directional_store,
     load_plays,
     load_story_texts,
     load_video_features,

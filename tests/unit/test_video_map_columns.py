@@ -70,7 +70,20 @@ def built_map(monkeypatch):
         "active_embedding_backend",
         lambda: type("B", (), {"model_id": lambda self: "test-model"})(),
     )
-    monkeypatch.setattr(video_map.embeddings, "load_embeddings", lambda **kw: (item_ids, matrix))
+
+    def _load_reduced(model, pca_dim, pca_sample, **kw):
+        # The batched reduction itself runs; only the dense-store read is stubbed.
+        reduced, typicality = video_map.reduce_batched(
+            len(item_ids),
+            lambda pos: matrix[pos].copy(),
+            matrix.mean(axis=0),
+            video_map.pca_sample_mask(item_ids, pca_sample),
+            pca_dim,
+            batch_size=7,
+        )
+        return item_ids, reduced, typicality, matrix.shape[1]
+
+    monkeypatch.setattr(video_map, "load_reduced", _load_reduced)
     # No previous build on disk, so niche ids start fresh.
     monkeypatch.setattr(video_map.data_io, "exists", lambda **kw: False)
     monkeypatch.setattr(
