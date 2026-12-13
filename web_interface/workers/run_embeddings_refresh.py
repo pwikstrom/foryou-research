@@ -36,11 +36,17 @@ _LEASE_STALE_S = 3600
 def _claim_link(run_id: str, chunk: int) -> bool:
     """Atomically claim the right to execute link ``chunk`` of ``run_id``.
 
-    Link 0 claims the whole run: it loses when a fresh lease names another
-    run (a live chain — however it was dispatched). Later links lose when the
-    lease moved to another run or their chunk was already executed (a Cloud
-    Tasks redelivery of a link that outlived its dispatch deadline while the
-    original execution kept running — the duplicate-shard failure mode).
+    Link 0 of a new run claims the whole run: it loses when a live lease names
+    another run (a live chain — however it was dispatched). Every other claim
+    loses when the lease moved to another run, when this run already finished,
+    or when the chunk was already executed (a Cloud Tasks redelivery of a link
+    whose first attempt is still running or already done — the duplicate-shard
+    failure mode, and on 2026-12-12 the run that advanced while its chain still
+    had 12 batches to go).
+
+    A released lease keeps its run id and executed chunks, so a redelivery that
+    arrives after the run finished is still recognised as one; it stops
+    blocking other runs the moment it is released.
 
     Args:
         run_id: This execution's run id.
@@ -55,12 +61,17 @@ def _claim_link(run_id: str, chunk: int) -> bool:
 
     def _mutate(lease):
         lease = lease if isinstance(lease, dict) else {}
-        fresh = time.time() - float(lease.get("updated_at") or 0) <= _LEASE_STALE_S
-        if chunk == 0:
-            if fresh and lease.get("run_id") not in (None, run_id):
+        owner = lease.get("run_id")
+        live = (
+            owner is not None
+            and not lease.get("released")
+            and time.time() - float(lease.get("updated_at") or 0) <= _LEASE_STALE_S
+        )
+        if owner != run_id:
+            if chunk != 0 or live:
                 return lease
             lease = {"run_id": run_id, "executed": {}}
-        elif lease.get("run_id") != run_id:
+        elif lease.get("released"):
             return lease
         executed = lease.setdefault("executed", {})
         if str(chunk) in executed:
@@ -77,16 +88,17 @@ def _claim_link(run_id: str, chunk: int) -> bool:
 
 
 def _release_lease(run_id: str) -> None:
-    """Blank the lease if this run still owns it (best-effort).
+    """Mark the lease released if this run still owns it (best-effort).
 
-    A run that dies without releasing goes stale after ``_LEASE_STALE_S``
-    and stops blocking on its own.
+    The record stays (see :func:`_claim_link`); only the block on other runs
+    lifts. A run that dies without releasing goes stale after
+    ``_LEASE_STALE_S`` and stops blocking on its own.
     """
     import fyp.core.data_io as data_io
 
     def _mutate(lease):
         if isinstance(lease, dict) and lease.get("run_id") == run_id:
-            return {}
+            return {**lease, "released": True, "updated_at": time.time()}
         return lease
 
     try:
@@ -95,6 +107,71 @@ def _release_lease(run_id: str) -> None:
         )
     except Exception:
         pass
+
+
+def claim_delivery(task_args: dict, delivery_id: str | None = None) -> bool:
+    """Decide whether this delivery of a link may run (the single-run guard).
+
+    Called before the link touches anything: by the Cloud Tasks runtime before
+    it writes the status file (``WorkerSpec.claim``), and by the local chain
+    loop before each link. A refused delivery must leave no trace — the live
+    chain owns the status file, the stats row and the refresh run.
+
+    Link 0 gets its run id here when the dispatcher sent none. On Cloud Run it
+    is derived from the Cloud Task's name, which a redelivery repeats, so a
+    redelivered first link is recognised as the same run; a fresh uuid would
+    make it look like a new run, and once the original released the lease it
+    would run (and advance the refresh run) a second time.
+
+    Args:
+        task_args: The link's arguments; ``run_id`` is set in place when absent.
+        delivery_id: The Cloud Task's name (``X-CloudTasks-TaskName``), or
+            None outside Cloud Tasks.
+
+    Returns:
+        True when this delivery won the claim and should run.
+    """
+    if not task_args.get("run_id"):
+        task_args["run_id"] = f"task-{delivery_id}" if delivery_id else uuid.uuid4().hex
+    return _claim_link(str(task_args["run_id"]), int(task_args.get("chunk_index", 0)))
+
+
+def _report_skipped(reporter: TaskStatusReporter, embedded_so_far: int) -> None:
+    """Close a local run whose link lost the claim to another live run.
+
+    Local mode only: the subprocess has its own status, so nothing live is
+    overwritten. On Cloud Run a refused delivery never reaches the reporter.
+    """
+    reporter.log(
+        "Another embeddings refresh is already live (or this link already "
+        "ran) — skipping this run to avoid duplicate shards."
+    )
+    reporter.update_progress(100, "Skipped — refresh already running")
+    # An explicit zero: a skipped link wrote nothing, so a pipeline built on
+    # this step must not rebuild the map off it. Absent signals mean "unknown"
+    # downstream and would (correctly) refresh everything.
+    reporter.emit_data({"embeddings_embedded_run": embedded_so_far, "embeddings_skipped": True})
+
+
+def run_locally(reporter: TaskStatusReporter, task_args: dict) -> int:
+    """Run the whole chain in this process, claiming each link first.
+
+    Args:
+        reporter: The local status reporter.
+        task_args: The first link's arguments.
+
+    Returns:
+        The number of links that ran.
+    """
+    from web_interface.tasks.worker_runner import chain_locally
+
+    def _claim(link_args: dict) -> bool:
+        if claim_delivery(link_args):
+            return True
+        _report_skipped(reporter, int(link_args.get("embedded_so_far", 0)))
+        return False
+
+    return chain_locally(run_embeddings_refresh, reporter, task_args, claim=_claim)
 
 
 def run_embeddings_refresh(
@@ -106,7 +183,7 @@ def run_embeddings_refresh(
         reporter: Status reporter (GCS or local).
         task_args: Optional ``batch_size``, ``max_batches``, ``chunk_index``,
             ``initial_total``. Chain-internal: ``run_id`` (the single-flight
-            lease owner; minted at link 0 when absent) and ``embedded_so_far``
+            lease owner, set by :func:`claim_delivery`) and ``embedded_so_far``
             (the running total this chain has written, carried across links so
             the refresh pipeline can ask "did this step produce anything?" —
             the last link is the only one the pipeline sees).
@@ -114,6 +191,10 @@ def run_embeddings_refresh(
     Returns:
         Dict with ``chain=True`` and ``next_task_args`` if more batches remain,
         else ``None``.
+
+    The caller has already won this link's claim (:func:`claim_delivery`):
+    the Cloud Tasks runtime through ``WorkerSpec.claim``, local mode through
+    :func:`run_locally`.
     """
     from fyp.analysis.embeddings import active_embedding_backend, embed_pending
 
@@ -126,18 +207,6 @@ def run_embeddings_refresh(
     initial_total = int(task_args.get("initial_total", 0))
     embedded_so_far = int(task_args.get("embedded_so_far", 0))
     run_id = str(task_args.get("run_id") or uuid.uuid4().hex)
-
-    if not _claim_link(run_id, chunk_index):
-        reporter.log(
-            "Another embeddings refresh is already live (or this link already "
-            "ran) — skipping this dispatch to avoid duplicate shards."
-        )
-        reporter.update_progress(100, "Skipped — refresh already running")
-        # An explicit zero: a skipped link wrote nothing, so a pipeline built on
-        # this step must not rebuild the map off it. Absent signals mean
-        # "unknown" downstream and would (correctly) refresh everything.
-        reporter.emit_data({"embeddings_embedded_run": embedded_so_far, "embeddings_skipped": True})
-        return None
 
     backend = active_embedding_backend()
     reporter.log(
@@ -230,7 +299,6 @@ if __name__ == "__main__":
     import argparse
 
     from web_interface.tasks.task_status import LocalStatusReporter
-    from web_interface.tasks.worker_runner import chain_locally
 
     parser = argparse.ArgumentParser(description="Embed pending annotated videos")
     parser.add_argument(
@@ -247,7 +315,7 @@ if __name__ == "__main__":
     reporter = LocalStatusReporter("embeddings_refresh")
     task_args = {"batch_size": args.batch_size, "max_batches": args.max_batches}
     try:
-        chain_locally(run_embeddings_refresh, reporter, task_args)
+        run_locally(reporter, task_args)
         reporter.complete()
         print("Embeddings refresh completed.")
         os._exit(0)

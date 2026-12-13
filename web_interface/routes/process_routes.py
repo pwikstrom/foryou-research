@@ -657,8 +657,15 @@ def internal_run_task(name: str):
 
     task_args = request.json or {}
 
-    # Run synchronously -- Cloud Tasks will wait for the response.
-    ok = runtime.run_task_with_stats(name, task_args, retry_count=retry_count)
+    # Run synchronously -- Cloud Tasks will wait for the response. The task
+    # name is the same on every attempt of one task, so a worker's delivery
+    # guard can recognise a redelivery (see runtime.run_task_with_stats).
+    ok = runtime.run_task_with_stats(
+        name,
+        task_args,
+        retry_count=retry_count,
+        delivery_id=request.headers.get("X-CloudTasks-TaskName") or None,
+    )
 
     if ok:
         return "OK", 200

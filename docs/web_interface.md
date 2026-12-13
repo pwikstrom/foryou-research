@@ -202,7 +202,11 @@ subprocess. Cloud Tasks deliver to the CSRF-exempt `internal_bp` blueprint at
   file so a Cloud Tasks redelivery can never run two appenders against the
   embedding shard store at once; the store readers additionally dedupe on
   item id, last occurrence wins (see
-  [decision 0009](decisions/0009-embeddings-single-flight-lease.md)).
+  [decision 0009](decisions/0009-embeddings-single-flight-lease.md)). The
+  claim is the worker's delivery guard (`WorkerSpec.claim`), asked by the task
+  runner before it writes anything, so a refused redelivery is acknowledged
+  without touching the status file, the stats or the refresh run (see
+  [decision 0034](decisions/0034-a-refused-delivery-leaves-no-trace.md)).
 
 **Self-chaining.** Long-running workers (the annotator, the scrapers, the
 heavy refreshes) process one batch per Cloud Task and return

@@ -7,7 +7,8 @@ the store and the duplicates crashed sessions_refresh downstream. The lease
 makes every dispatch path single-flight: link 0 claims the whole run (losing
 against a fresh lease held by another run, whatever dispatched it), and each
 chain link claims its chunk so a redelivered link exits instead of embedding
-the slice again.
+the slice again. What the task runner does with a refused delivery is pinned
+in test_duplicate_delivery_refused.py.
 """
 
 import time
@@ -107,19 +108,40 @@ class _Reporter:
         return False
 
 
-def test_worker_skips_when_another_run_holds_the_lease(monkeypatch):
-    """The worker exits cleanly (no embed, no shard) when it loses the claim."""
+def test_released_run_refuses_its_own_redeliveries(monkeypatch):
+    """A finished run's record outlives the release, so its links stay claimed."""
+    store: dict = {}
+    monkeypatch.setattr(data_io, "update_json", _fake_update_json(store))
+    assert rer._claim_link("runA", 0) is True
+    assert rer._claim_link("runA", 1) is True
+    rer._release_lease("runA")
+    assert rer._claim_link("runA", 0) is False
+    assert rer._claim_link("runA", 1) is False
+    assert rer._claim_link("runA", 2) is False, "a released run takes no new links"
+
+
+def test_same_run_link0_redelivery_loses_while_live(monkeypatch):
+    """A redelivered first link (same run id) must not reset the live lease."""
+    store: dict = {}
+    monkeypatch.setattr(data_io, "update_json", _fake_update_json(store))
+    assert rer._claim_link("runA", 0) is True
+    assert rer._claim_link("runA", 1) is True
+    assert rer._claim_link("runA", 0) is False
+    assert store[rer._LEASE_FILE]["executed"] == {"0": True, "1": True}
+
+
+def test_local_run_skips_when_another_run_holds_the_lease(monkeypatch):
+    """Locally the chain loop asks the same guard; a lost claim embeds nothing."""
     store: dict = {}
     monkeypatch.setattr(data_io, "update_json", _fake_update_json(store))
     assert rer._claim_link("live-run", 0) is True
 
     def _boom(**kw):
-        raise AssertionError("embed_pending must not run on a lost claim")
+        raise AssertionError("the worker must not run on a lost claim")
 
-    import fyp.analysis.embeddings as embeddings_mod
-
-    monkeypatch.setattr(embeddings_mod, "embed_pending", _boom)
+    monkeypatch.setattr(rer, "run_embeddings_refresh", _boom)
     reporter = _Reporter()
-    result = rer.run_embeddings_refresh(reporter=reporter, task_args={})
-    assert result is None
+    assert rer.run_locally(reporter, {}) == 0
     assert any("skipping" in m.lower() for m in reporter.messages)
+    # The explicit zero the local refresh driver reads as "nothing new".
+    assert reporter.data == {"embeddings_embedded_run": 0, "embeddings_skipped": True}

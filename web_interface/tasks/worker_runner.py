@@ -68,6 +68,7 @@ def chain_locally(
     task_args: dict,
     *,
     honour_delay: bool = False,
+    claim: Callable[[dict], bool] | None = None,
 ) -> int:
     """Run every link of a self-chaining worker in this process.
 
@@ -83,12 +84,17 @@ def chain_locally(
         honour_delay: Sleep for a link's ``next_dispatch_delay_seconds``
             before the next one, as the Cloud Tasks schedule would (a poll
             loop would otherwise spin).
+        claim: The worker's single-run guard, asked before each link (the
+            Cloud Tasks runtime asks the same guard through
+            ``WorkerSpec.claim``). A refused link ends the chain unrun.
 
     Returns:
         The number of links run.
     """
     links = 0
     while True:
+        if claim is not None and not claim(task_args):
+            return links
         result = run_fn(reporter=reporter, task_args=task_args)
         links += 1
         if not result or not result.get("chain"):

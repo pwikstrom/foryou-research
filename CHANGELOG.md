@@ -292,6 +292,15 @@ public version. Entries below describe the Hub as it stands at that release.
 
 ### Fixed
 
+- **A redelivered embeddings link no longer moves a refresh run on.** When
+  Cloud Tasks lost track of a running link and delivered it again, the
+  embeddings guard refused the second delivery, but the task runner then
+  treated it as a finished step: it marked the live run's status completed,
+  wrote a stats row and started the map, study and leaf refreshes while the
+  real chain still had batches to embed (2026-12-12). The guard now runs
+  before the task runner writes anything, and a refused delivery changes
+  nothing. A redelivered first link is recognised by its Cloud Task's name, so
+  it is refused even when its run has already finished (decision 0034).
 - **The second machine gives its memory back while it has nothing to
   annotate.** The backlog annotator kept its two Qwen copies (about 83 GB on
   the Mac Studio) and the extraction tools (about 4 GB) loaded from its first

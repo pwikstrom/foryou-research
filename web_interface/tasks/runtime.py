@@ -55,16 +55,24 @@ MAX_APP_RETRIES = 4
 # Registry of task functions for Cloud Tasks execution.
 _task_functions_loaded = False
 TASK_FUNCTIONS: dict[str, callable] = {}
+# Delivery guards of the workers that declare one (WorkerSpec.claim).
+TASK_CLAIMS: dict[str, callable] = {}
 
 
 def ensure_task_functions_loaded() -> None:
-    """Lazily load task functions on first use."""
+    """Lazily load task functions (and their delivery guards) on first use.
+
+    Both tables are filled together, and only once both loaded: a worker whose
+    entry point is callable while its guard is missing would run unguarded.
+    """
     global _task_functions_loaded
     if _task_functions_loaded:
         return
+    functions = worker_registry.load_task_functions()
+    claims = worker_registry.load_delivery_claims()
+    TASK_FUNCTIONS.update(functions)
+    TASK_CLAIMS.update(claims)
     _task_functions_loaded = True
-
-    TASK_FUNCTIONS.update(worker_registry.load_task_functions())
 
 
 def _get_status_key(name: str, task_args: dict) -> str:
@@ -210,7 +218,9 @@ def _merge_run_stats(
     return merged
 
 
-def run_task_with_stats(name: str, task_args: dict, retry_count: int = 0) -> bool:
+def run_task_with_stats(
+    name: str, task_args: dict, retry_count: int = 0, delivery_id: str | None = None
+) -> bool:
     """Execute a task function and update process_stats on completion.
 
     Args:
@@ -218,11 +228,25 @@ def run_task_with_stats(name: str, task_args: dict, retry_count: int = 0) -> boo
         task_args: the task's arguments.
         retry_count: Cloud Tasks' ``X-CloudTasks-TaskRetryCount`` for this
             attempt (0 on the first try).
+        delivery_id: Cloud Tasks' ``X-CloudTasks-TaskName`` — the same on every
+            attempt of one task, which is what lets a worker's delivery guard
+            tell a redelivery from a new dispatch.
 
     Returns:
-        True when the task succeeded (or handed off to a chain link), False
-        when it failed. ``internal_run_task`` turns a False into an HTTP 503
-        for retry-safe tasks so Cloud Tasks retries them.
+        True when the task succeeded (or handed off to a chain link, or was a
+        duplicate delivery the worker's guard refused), False when it failed.
+        ``internal_run_task`` turns a False into an HTTP 503 for retry-safe
+        tasks so Cloud Tasks retries them.
+
+    Duplicate deliveries:
+    - Cloud Tasks redelivers a task whose attempt it lost track of (an attempt
+      ending ``UNKNOWN`` after a dropped connection) while that attempt keeps
+      running. A worker with a delivery guard (``WorkerSpec.claim``) is asked
+      FIRST, before anything below writes: a refused delivery belongs to a
+      chain that is live (or already done), so it is acknowledged without
+      touching the status file, the stats row, the run log or the refresh run.
+      Completing it as an ordinary success is what advanced a refresh run past
+      a still-running embeddings chain on 2026-12-12.
 
     Chain contract:
     - If the task function returns ``{"chain": True, "next_task_args": ...}``,
@@ -238,6 +262,25 @@ def run_task_with_stats(name: str, task_args: dict, retry_count: int = 0) -> boo
     from datetime import datetime
 
     from .process_manager import dispatch_cloud_task
+
+    # The delivery guard runs before anything is written. A claim that cannot
+    # be decided (storage error) fails the step through the ordinary failure
+    # path below rather than running it unguarded.
+    claim_error: Exception | None = None
+    try:
+        ensure_task_functions_loaded()
+        claim = TASK_CLAIMS.get(name)
+        if claim is not None and not claim(task_args, delivery_id):
+            print(
+                f"[{name}] Duplicate delivery refused by the single-run guard "
+                f"(chunk {task_args.get('chunk_index', 0)}, run "
+                f"{task_args.get('run_id')}, attempt {retry_count + 1}, task "
+                f"{delivery_id}): the live chain owns this link; acknowledged "
+                f"without running, and the refresh run is left alone."
+            )
+            return True
+    except Exception as exc:
+        claim_error = exc
 
     status_key = _get_status_key(name, task_args)
     reporter = GCSStatusReporter(status_key)
@@ -327,6 +370,8 @@ def run_task_with_stats(name: str, task_args: dict, retry_count: int = 0) -> boo
             reload_var_schema_if_changed()
         except Exception as e:
             print(f"[task {name}] reload_var_schema_if_changed failed: {e}")
+        if claim_error is not None:
+            raise claim_error
         task_func = TASK_FUNCTIONS[name]
         chain_result = task_func(reporter=reporter, task_args=task_args)
 

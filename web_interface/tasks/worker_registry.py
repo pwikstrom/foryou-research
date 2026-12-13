@@ -52,6 +52,12 @@ class WorkerSpec:
             card endpoint; the rest have dedicated endpoints.
         pipeline_step: A step the local refresh-run driver spawns
             (``process_manager.local_pipeline_module_map``).
+        claim: Name of a function in the worker module,
+            ``claim(task_args, delivery_id) -> bool``, that decides whether
+            this delivery may run at all. The Cloud Tasks runtime calls it
+            BEFORE it touches the task's status file, stats or refresh run, so
+            a refused delivery (a redelivered link of a chain that is still
+            live) is acknowledged without a trace. None: every delivery runs.
     """
 
     name: str
@@ -61,6 +67,7 @@ class WorkerSpec:
     tracked: bool = True
     generic_start: bool = False
     pipeline_step: bool = False
+    claim: str | None = None
 
     @property
     def function_name(self) -> str:
@@ -168,7 +175,13 @@ WORKERS: dict[str, WorkerSpec] = {
             generic_start=True,
             pipeline_step=True,
         ),
-        _w("embeddings_refresh", deadline=_MAX, generic_start=True, pipeline_step=True),
+        _w(
+            "embeddings_refresh",
+            deadline=_MAX,
+            generic_start=True,
+            pipeline_step=True,
+            claim="claim_delivery",
+        ),
         _w(
             "video_map_refresh",
             deadline=_MAX,
@@ -228,3 +241,16 @@ def load_task_functions() -> dict[str, Callable]:
     for alias, module in _TASK_ALIASES.items():
         functions[alias] = getattr(importlib.import_module(module), module.rsplit(".", 1)[1])
     return functions
+
+
+def load_delivery_claims() -> dict[str, Callable]:
+    """Import the workers that guard their deliveries and return their claims.
+
+    ``{task name: claim(task_args, delivery_id) -> bool}`` — see
+    :attr:`WorkerSpec.claim`. Workers without a claim are absent.
+    """
+    return {
+        spec.name: getattr(importlib.import_module(spec.module), spec.claim)
+        for spec in WORKERS.values()
+        if spec.claim
+    }
