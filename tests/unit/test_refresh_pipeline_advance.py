@@ -546,3 +546,103 @@ def test_an_outstanding_fan_out_is_not_declared_abandoned(runner, monkeypatch):
     assert 'refresh_run.get("fork")' in line, (
         "the abandoned-run sweep must stand down while a fan-out is outstanding"
     )
+
+
+# ---------------------------------------------------------------------------
+# A step moves its run on once (Cloud Tasks can deliver a step twice)
+# ---------------------------------------------------------------------------
+
+
+def _run_up_to_recode(runner) -> str:
+    """A consolidation run whose map has finished once and whose recode is running."""
+    record = runner.seed("consolidate_enrichment", kind="consolidate", started_by="patrik")
+    run_id = record["run_id"]
+    runner.finish(
+        "consolidate_enrichment",
+        {
+            "pipeline_impact": {
+                "new_annotation_item_count": 7673,
+                "affected_study_names": ["s1", "s2"],
+                "affected_collection_ids": ["c1"],
+            }
+        },
+    )
+    runtime._advance_refresh_run("consolidate_enrichment", {"pipeline_run_id": run_id}, "Success")
+    runner.finish("embeddings_refresh", {"embeddings_embedded_run": 7673})
+    runtime._advance_refresh_run("embeddings_refresh", {"pipeline_run_id": run_id}, "Success")
+    runner.finish("video_map_refresh", {"map_niche_changed": 1200})
+    runtime._advance_refresh_run("video_map_refresh", {"pipeline_run_id": run_id}, "Success")
+    assert runner.names() == ["embeddings_refresh", "video_map_refresh", "recode_refresh_studies"]
+    return run_id
+
+
+def test_a_step_delivered_twice_moves_the_run_on_once(runner):
+    """The second copy of the map finishing must not move the run past recode.
+
+    Before: the second report pruned group stats and PCA as "study definitions
+    did not run" while recode was still rebuilding them, and forked timelines
+    and sessions early.
+    """
+    run_id = _run_up_to_recode(runner)
+    before = runner.states()
+
+    runner.finish("video_map_refresh", {"map_niche_changed": 1200})
+    runtime._advance_refresh_run("video_map_refresh", {"pipeline_run_id": run_id}, "Success")
+
+    assert runner.names() == ["embeddings_refresh", "video_map_refresh", "recode_refresh_studies"]
+    assert runner.states() == before
+    assert before["meta_refresh_groups"] == "planned" and before["pca_refresh"] == "planned"
+
+    # The run carries on normally when recode itself reports.
+    runner.finish("recode_refresh_studies", {"studies_changed": ["s1"]})
+    runtime._advance_refresh_run("recode_refresh_studies", {"pipeline_run_id": run_id}, "Success")
+    assert set(runner.names()[3:]) == set(rp.LEAVES)
+
+
+def test_a_failing_copy_does_not_stop_a_run_the_first_copy_moved_on(runner):
+    run_id = _run_up_to_recode(runner)
+
+    runtime._advance_refresh_run("video_map_refresh", {"pipeline_run_id": run_id}, "Fail")
+
+    run = rp.load_run()
+    assert run["in_flight"] is True and run["partial"] is False
+    assert run["failed_at"] is None
+    assert runner.states()["recode_refresh_studies"] == "dispatched"
+
+
+def test_a_leaf_reporting_twice_still_closes_the_fan_out(runner):
+    """Leaves are not deduplicated: a duplicate leaf may be the last event."""
+    record = runner.seed("consolidate_enrichment", kind="consolidate")
+    fork_ts = datetime.now(UTC).isoformat()
+    leaves = ["meta_refresh_groups", "pca_refresh"]
+    leaf_args = {
+        "pipeline_run_id": record["run_id"],
+        "pipeline_leaves": leaves,
+        "pipeline_fork_ts": fork_ts,
+    }
+    runner.finish("pca_refresh", {})
+    runner.statuses["meta_refresh_groups"] = {
+        "state": "running",
+        "updated_at": datetime.now(UTC).isoformat(),
+    }
+    runtime._advance_refresh_run("pca_refresh", leaf_args, "Success")
+    assert rp.load_run()["in_flight"] is True
+
+    runner.finish("meta_refresh_groups", {})
+    runtime._advance_refresh_run("pca_refresh", leaf_args, "Success")
+    assert rp.load_run()["in_flight"] is False
+
+
+def test_an_unreadable_record_still_moves_the_run_on(runner, monkeypatch):
+    """A lost advance would stall the run; the check fails open."""
+    record = runner.seed("video_map_refresh", kind="card", started_by="patrik")
+    runner.finish("video_map_refresh", {"map_niche_changed": 3120})
+
+    def _broken(run_id, step):
+        raise OSError("storage unavailable")
+
+    monkeypatch.setattr(rp, "claim_step_report", _broken)
+    runtime._advance_refresh_run(
+        "video_map_refresh", {"pipeline_run_id": record["run_id"]}, "Success"
+    )
+    assert runner.names() == ["recode_refresh_studies"]

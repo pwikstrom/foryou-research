@@ -791,8 +791,27 @@ def _advance_refresh_run(name: str, task_args: dict, outcome: str, cancelled: bo
         return
 
     if name in leaves:
+        # Not deduplicated: the fan-out barrier reads every leaf's status file
+        # and is safe to run again, and a duplicate leaf finishing last may be
+        # the only event left to close the run.
         _maybe_finish_forked_pipeline(
             leaves, fork_ts=task_args.get("pipeline_fork_ts"), run_id=run_id
+        )
+        return
+
+    # A step moves its run on once (see refresh_pipeline.claim_step_report).
+    # If the record cannot be read, fall back to advancing as before: a lost
+    # advance would stall the run, a repeated one is the rare case guarded here.
+    try:
+        first_report = refresh_pipeline.claim_step_report(run_id, name)
+    except Exception as exc:
+        print(f"[{name}] Refresh run {run_id}: could not record this step's report: {exc}")
+        first_report = True
+    if not first_report:
+        print(
+            f"[{name}] Refresh run {run_id}: this step already reported how it "
+            f"ended (Cloud Tasks delivered it twice); not moving the run on again "
+            f"(this copy: {'cancelled' if cancelled else outcome})."
         )
         return
 

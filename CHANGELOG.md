@@ -292,6 +292,15 @@ public version. Entries below describe the Hub as it stands at that release.
 
 ### Fixed
 
+- **A step delivered twice no longer moves a refresh run on twice.** When
+  Cloud Tasks delivered a refresh step a second time, both copies finished
+  and both moved the run on. After a semantic map that finished twice, the run
+  skipped group stats and PCA as "study definitions did not run" while those
+  were still being rebuilt, and started timelines and sessions early. Each
+  step's first report now wins and a later one is ignored. This also keeps a
+  run that stopped at a failed step reading "stopped" when the queue's retry
+  of that step succeeds, instead of "nothing downstream needed refreshing"
+  (decision 0036).
 - **A redelivered embeddings link no longer moves a refresh run on.** When
   Cloud Tasks lost track of a running link and delivered it again, the
   embeddings guard refused the second delivery, but the task runner then

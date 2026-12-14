@@ -866,6 +866,47 @@ def next_stage_index(steps: dict) -> int:
     return len([n for n in STEP_ORDER if (steps.get(n) or {}).get("state") in live]) + 1
 
 
+def claim_step_report(run_id: str, step: str) -> bool:
+    """Record that ``step`` has reported how it ended to run ``run_id``.
+
+    A step moves its run on once. Cloud Tasks can deliver a step twice (an
+    attempt whose connection dropped is redelivered while it keeps running),
+    and both copies finish. The second report used to advance the run again:
+    after a semantic map that finished twice, the run dropped group stats and
+    PCA as "study definitions did not run" while those definitions were still
+    being rebuilt, and started timelines and sessions early.
+
+    The first report wins, whatever its outcome. Not a compare-and-swap (see
+    :func:`mutate_run`): two copies of one step finish a queue backoff apart,
+    a minute or more, so the reload before the write is enough.
+
+    Args:
+        run_id: The run the reporting step belongs to.
+        step: The step reporting.
+
+    Returns:
+        False when this step already reported to this run; True otherwise,
+        including when the run is gone or replaced (the caller's own run-id
+        checks decide those cases).
+    """
+    first = {"v": True}
+
+    def _apply(record: dict) -> bool | None:
+        if record.get("run_id") != run_id:
+            return False
+        entry = (record.get("steps") or {}).get(step)
+        if not isinstance(entry, dict):
+            return False
+        if entry.get("reported_ts"):
+            first["v"] = False
+            return False
+        record["steps"][step] = {**entry, "reported_ts": _now()}
+        return None
+
+    mutate_run(_apply)
+    return first["v"]
+
+
 def record_dispatch(
     run_id: str,
     dispatched: dict[str, dict],

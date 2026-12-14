@@ -386,6 +386,13 @@ every 30 s while open, so a run the server starts on its own is noticed.
 `sessions_refresh` is also chained after every study save, which is a private
 chain rather than a run and stays out of the chart.
 
+**Duplicate deliveries.** Cloud Tasks can deliver a step twice (an attempt
+whose connection drops is delivered again while it keeps running), and both
+copies finish. Each step moves its run on once: its first report is recorded
+on the run record and a later one is ignored, so a second copy can neither
+advance nor end the run. Fan-out leaves are exempt, since their barrier is safe
+to repeat (see [decision 0036](decisions/0036-a-step-moves-its-run-on-once.md)).
+
 ### Study modal and per-user preferences
 
 The edit-study modal's footer groups Delete | Rename | Duplicate: delete and
